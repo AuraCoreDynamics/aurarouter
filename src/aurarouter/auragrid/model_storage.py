@@ -228,7 +228,7 @@ class GridModelStorage:
             manifest_path = f"models/{model_id}/_manifest.json"
             return bool(await self._storage.exists(manifest_path))
 
-        except Exception as ex:  # noqa: F841
+        except Exception:
             logger.debug("auragrid.model_storage.has_model_error", exc_info=True)
             return False
 

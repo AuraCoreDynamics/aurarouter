@@ -22,7 +22,7 @@ class OllamaDiscovery:
 
     def __init__(
         self,
-        default_endpoint: str = "http://localhost:11434",
+        default_endpoint: Optional[str] = None,
         cell_membership: Optional[Any] = None,
         poll_interval: float = 5.0,
     ):
@@ -35,7 +35,11 @@ class OllamaDiscovery:
             poll_interval: Interval in seconds between membership polls
         """
         self._endpoints: List[str] = []
-        self._default_endpoint = default_endpoint
+        self._default_endpoint = (
+            default_endpoint
+            if default_endpoint is not None
+            else os.environ.get("OLLAMA_HOST") or ""
+        )
         self._cell_membership: Optional[Any] = cell_membership
         self._poll_interval = poll_interval
         self._discover_task: Optional[asyncio.Task] = None

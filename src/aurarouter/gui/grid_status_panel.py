@@ -59,7 +59,7 @@ class _StatusWorker(QObject):
                         "models": "—",
                         "last_seen": "just now",
                     })
-            except Exception as ex:  # noqa: F841
+            except Exception:
                 logger.debug("gui.grid_status_panel.run_error", exc_info=True)
 
             # Try to gather recent events via auragrid-py EventClient.
@@ -77,7 +77,7 @@ class _StatusWorker(QObject):
                     ]
                 else:
                     result["events"] = ["(Running in standalone mode — no AuraGrid IPC session active)"]
-            except Exception as ex:  # noqa: F841
+            except Exception:
                 logger.debug("gui.grid_status_panel.run_error", exc_info=True)
                 result["events"] = ["(Event log requires auragrid-py SDK)"]
 
