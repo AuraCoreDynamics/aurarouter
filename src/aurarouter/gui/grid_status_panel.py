@@ -83,6 +83,7 @@ class _StatusWorker(QObject):
 
             self.finished.emit(result)
         except Exception as exc:
+            logger.debug("gui.grid_status_panel.worker_error", exc_info=True)
             self.error.emit(str(exc))
 
 
