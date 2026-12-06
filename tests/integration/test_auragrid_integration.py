@@ -374,7 +374,7 @@ class TestManifestBuilder:
         )
         
         assert len(builder.services) == 1
-        assert builder.services[0]["MasId"] == "service-1"
+        assert builder.services[0]["masId"] == "service-1"
 
     def test_manifest_build(self):
         """Test building manifest."""
@@ -383,9 +383,9 @@ class TestManifestBuilder:
         
         manifest = builder.build()
         
-        assert manifest["AppId"] == "aurarouter-v2"
-        assert manifest["Name"] == "AuraRouter"
-        assert len(manifest["Services"]) == 1
+        assert manifest["appId"] == "aurarouter-v2"
+        assert manifest["name"] == "AuraRouter"
+        assert len(manifest["services"]) == 1
 
     def test_manifest_to_json(self):
         """Test serializing manifest to JSON."""
@@ -393,16 +393,16 @@ class TestManifestBuilder:
         json_str = builder.to_json()
         
         data = json.loads(json_str)
-        assert "AppId" in data
-        assert "Services" in data
+        assert "appId" in data
+        assert "services" in data
 
     def test_create_default_manifest(self):
         """Test creating default manifest."""
         manifest = create_default_manifest()
         
-        assert manifest["AppId"] == "aurarouter-v2"
-        assert len(manifest["Services"]) == 1
-        assert manifest["Services"][0]["MasId"] == "aurarouter-node"
+        assert manifest["appId"] == "aurarouter-v2"
+        assert len(manifest["services"]) == 1
+        assert manifest["services"][0]["masId"] == "aurarouter-node"
 
 
 class TestMasHost:
@@ -429,7 +429,7 @@ class TestBackwardsCompatibility:
         """Test that aurarouter package imports without AuraGrid SDK."""
         # This is imported at module level, so if we got here, it worked
         import aurarouter
-        assert aurarouter.__version__ == aurarouter.__version__  # Version exists
+        assert isinstance(aurarouter.__version__, str) and len(aurarouter.__version__) > 0
 
     def test_auragrid_optional(self):
         """Test that auragrid module is optional."""

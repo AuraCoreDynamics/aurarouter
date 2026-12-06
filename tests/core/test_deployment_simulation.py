@@ -24,12 +24,12 @@ class TestDeploymentManifestContract:
         with open(manifest_path) as f:
             m = json.load(f)
 
-        # Top-level required by AppManifest.cs
-        assert isinstance(m["AppId"], str)
-        assert isinstance(m["Name"], str)
-        assert isinstance(m["Version"], str)
-        assert isinstance(m["Services"], list)
-        assert len(m["Services"]) >= 1
+        # Top-level required by app.manifest.schema.json (camelCase)
+        assert isinstance(m["appId"], str)
+        assert isinstance(m["name"], str)
+        assert isinstance(m["version"], str)
+        assert isinstance(m["services"], list)
+        assert len(m["services"]) >= 1
 
     def test_service_definition_fields(self):
         """Each service has MasDefinition-compatible fields."""
@@ -39,27 +39,27 @@ class TestDeploymentManifestContract:
         with open(manifest_path) as f:
             m = json.load(f)
 
-        for svc in m["Services"]:
-            assert "MasId" in svc, f"Missing MasId in service: {svc}"
-            assert "DisplayName" in svc, f"Missing DisplayName in service: {svc}"
-            # Runtime must be Python for ProcessMasLoader
-            assert svc.get("Runtime", "").lower() == "python"
+        for svc in m["services"]:
+            assert "masId" in svc, f"Missing masId in service: {svc}"
+            assert "displayName" in svc, f"Missing displayName in service: {svc}"
+            # runtime must be Python for ProcessMasLoader
+            assert svc.get("runtime", "").lower() == "python"
 
     def test_python_config_present(self):
-        """PythonConfig section is present with ScriptPath and ManagedVenvName."""
+        """pythonConfig section is present with scriptPath and managedVenv."""
         manifest_path = os.path.join(
             os.path.dirname(__file__), "..", "..", "manifests", "auragrid_manifest.json"
         )
         with open(manifest_path) as f:
             m = json.load(f)
 
-        for svc in m["Services"]:
-            if "PythonConfig" in svc:
-                pc = svc["PythonConfig"]
-                assert "ScriptPath" in pc
-                assert "ManagedVenvName" in pc
+        for svc in m["services"]:
+            if "pythonConfig" in svc:
+                pc = svc["pythonConfig"]
+                assert "scriptPath" in pc
+                assert "managedVenv" in pc
                 # Script path must be a valid relative path
-                assert pc["ScriptPath"].endswith(".py")
+                assert pc["scriptPath"].endswith(".py")
 
     def test_dynamic_manifest_matches_static_schema(self):
         """ManifestBuilder output matches the static manifest schema."""
@@ -67,13 +67,13 @@ class TestDeploymentManifestContract:
 
         dynamic = create_default_manifest()
         # Same keys
-        assert "AppId" in dynamic
-        assert "Name" in dynamic
-        assert "Version" in dynamic
-        assert "Services" in dynamic
-        for svc in dynamic["Services"]:
-            assert "MasId" in svc
-            assert "DisplayName" in svc
+        assert "appId" in dynamic
+        assert "name" in dynamic
+        assert "version" in dynamic
+        assert "services" in dynamic
+        for svc in dynamic["services"]:
+            assert "masId" in svc
+            assert "displayName" in svc
 
 
 class TestMasHostWiring:
