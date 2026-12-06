@@ -86,7 +86,6 @@ class ManifestBuilder:
             "name": self.name,
             "version": self.version,
             "description": "Multi-model routing fabric for local and cloud LLMs",
-            "isDefault": True,
             "services": self.services,
             "guiEntryPoints": [],
         }

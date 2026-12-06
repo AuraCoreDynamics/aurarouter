@@ -3,7 +3,6 @@
   "name": "AuraRouter",
   "version": "0.6.0",
   "description": "Multi-model routing fabric for local and cloud LLMs",
-  "isDefault": true,
   "services": [
     {
       "masId": "aurarouter-node",
