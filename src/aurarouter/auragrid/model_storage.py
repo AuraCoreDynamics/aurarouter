@@ -7,8 +7,9 @@ for large model files distributed across AuraGrid.
 
 import hashlib
 import json
+import os
 from pathlib import Path
-from typing import List, Optional
+from typing import Any, List, Optional
 
 from aurarouter._logging import get_logger
 
@@ -21,15 +22,16 @@ CHUNK_SIZE = 64 * 1024 * 1024
 class GridModelStorage:
     """Manages model storage on AuraGrid with chunked upload/download."""
 
-    def __init__(self, cache_dir: Optional[str] = None):
+    def __init__(self, cache_dir: Optional[str] = None, storage_client: Optional[Any] = None):
         """
         Initialize grid model storage.
 
         Args:
             cache_dir: Local directory for model caching (default: ~/.aurarouter/models)
+            storage_client: Optional injected auragrid.AsyncStorageClient instance
         """
-        self._storage = None
-        self._grid_storage_available = False
+        self._storage: Optional[Any] = storage_client
+        self._grid_storage_available = storage_client is not None
         self._cache_dir = Path(cache_dir) if cache_dir else Path.home() / ".aurarouter" / "models"
 
     async def start(self) -> None:
@@ -39,12 +41,23 @@ class GridModelStorage:
 
     async def _init_storage(self) -> None:
         """Initialize connection to AuraGrid storage provider."""
-        try:
-            from auragrid.sdk.storage import get_storage_provider
-            
-            self._storage = await get_storage_provider()
+        if self._storage is not None:
             self._grid_storage_available = True
-            logger.info("Connected to AuraGrid storage provider")
+            return
+
+        try:
+            from auragrid import AsyncGridContext, AsyncStorageClient, IpcOptions
+
+            _ = AsyncStorageClient
+            if not (os.environ.get("AURAGRID_IPC_PORT") and os.environ.get("AURAGRID_IPC_TOKEN")):
+                self._grid_storage_available = False
+                logger.debug("AuraGrid IPC env vars not set — running storage in standalone mode")
+                return
+
+            ctx = AsyncGridContext(IpcOptions.from_env())
+            self._storage = ctx.storage
+            self._grid_storage_available = True
+            logger.info("Connected to AuraGrid storage client")
 
         except ImportError:
             self._grid_storage_available = False
@@ -103,7 +116,7 @@ class GridModelStorage:
                     
                     # Upload chunk
                     chunk_path = f"models/{model_id}/chunks/{chunk_index:04d}.bin"
-                    await self._storage.write_async(chunk_path, chunk)
+                    await self._storage.write(chunk_path, chunk)
                     
                     logger.debug(f"Uploaded chunk {chunk_index} for {model_id}")
                     chunk_index += 1
@@ -121,7 +134,7 @@ class GridModelStorage:
 
             manifest_path = f"models/{model_id}/_manifest.json"
             manifest_data = json.dumps(manifest).encode("utf-8")
-            await self._storage.write_async(manifest_path, manifest_data)
+            await self._storage.write(manifest_path, manifest_data)
 
             logger.info(f"Model {model_id} uploaded successfully (checksum: {checksum[:8]}...)")
             return True
@@ -148,7 +161,10 @@ class GridModelStorage:
         try:
             # Download and parse manifest
             manifest_path = f"models/{model_id}/_manifest.json"
-            manifest_data = await self._storage.read_async(manifest_path)
+            manifest_data = await self._storage.read(manifest_path)
+            if manifest_data is None:
+                logger.warning(f"Model manifest not found: {manifest_path}")
+                return False
             manifest = json.loads(manifest_data.decode("utf-8"))
 
             chunk_count = manifest["chunk_count"]
@@ -166,7 +182,9 @@ class GridModelStorage:
             with open(local_path, "wb") as f:
                 for chunk_index in range(chunk_count):
                     chunk_path = f"models/{model_id}/chunks/{chunk_index:04d}.bin"
-                    chunk = await self._storage.read_async(chunk_path)
+                    chunk = await self._storage.read(chunk_path)
+                    if chunk is None:
+                        raise FileNotFoundError(f"Missing model chunk: {chunk_path}")
                     
                     hasher.update(chunk)
                     f.write(chunk)
@@ -208,8 +226,7 @@ class GridModelStorage:
 
         try:
             manifest_path = f"models/{model_id}/_manifest.json"
-            await self._storage.read_async(manifest_path)
-            return True
+            return bool(await self._storage.exists(manifest_path))
 
         except Exception as ex:  # noqa: F841
             logger.debug("auragrid.model_storage.has_model_error", exc_info=True)
@@ -227,7 +244,7 @@ class GridModelStorage:
             return []
 
         try:
-            files = await self._storage.list_async("models/")
+            files = await self._storage.list_files("models/")
             
             # Extract unique model IDs from paths like "models/{model_id}/..."
             model_ids = set()

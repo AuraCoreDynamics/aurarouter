@@ -1,21 +1,21 @@
 {
-  "AppId": "aurarouter-v2",
-  "Name": "AuraRouter",
-  "Version": "0.6.0",
-  "Description": "Multi-model routing fabric for local and cloud LLMs",
-  "IsDefault": true,
-  "Services": [
+  "appId": "aurarouter-v2",
+  "name": "AuraRouter",
+  "version": "0.6.0",
+  "description": "Multi-model routing fabric for local and cloud LLMs",
+  "isDefault": true,
+  "services": [
     {
-      "MasId": "aurarouter-node",
-      "DisplayName": "AuraRouter Inference Node",
-      "Mode": "Distributed",
-      "Runtime": "Python",
-      "PythonConfig": {
-        "ScriptPath": "src/aurarouter/__main__.py",
-        "Arguments": "--config auraconfig.yaml",
-        "WorkingDirectory": ".",
-        "ManagedVenvName": "aurarouter",
-        "RequirementsFile": "requirements.txt"
+      "masId": "aurarouter-node",
+      "displayName": "AuraRouter Inference Node",
+      "mode": "Distributed",
+      "runtime": "Python",
+      "pythonConfig": {
+        "scriptPath": "src/aurarouter/__main__.py",
+        "arguments": "--config auraconfig.yaml",
+        "workingDirectory": ".",
+        "managedVenv": "aurarouter",
+        "requirementsFile": "requirements.txt"
       }
     }
   ]

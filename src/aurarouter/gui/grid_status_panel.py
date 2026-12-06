@@ -62,18 +62,24 @@ class _StatusWorker(QObject):
             except Exception as ex:  # noqa: F841
                 logger.debug("gui.grid_status_panel.run_error", exc_info=True)
 
-            # Try to gather recent events from EventBridge.
+            # Try to gather recent events via auragrid-py EventClient.
             try:
-                from auragrid.sdk.event_bridge import get_recent_events
+                import os
+                from auragrid import GridContext, IpcOptions
 
-                events = get_recent_events("aurarouter.*", limit=20)
-                result["events"] = [
-                    f"[{e.get('timestamp', '?')}] {e.get('type', '?')}: {e.get('summary', '')}"
-                    for e in events
-                ]
+                if os.environ.get("AURAGRID_IPC_PORT") and os.environ.get("AURAGRID_IPC_TOKEN"):
+                    with GridContext(IpcOptions.from_env()) as ctx:
+                        events = ctx.events.consume("aurarouter.routing_requests", after=0, count=20)
+                    result["events"] = [
+                        f"[{getattr(e, 'timestamp', '?')}] {getattr(e, 'event_type', None) or 'event'}: "
+                        f"{getattr(e, 'event_id', '')}"
+                        for e in events
+                    ]
+                else:
+                    result["events"] = ["(Running in standalone mode — no AuraGrid IPC session active)"]
             except Exception as ex:  # noqa: F841
                 logger.debug("gui.grid_status_panel.run_error", exc_info=True)
-                result["events"] = ["(Event log requires AuraGrid EventBridge SDK)"]
+                result["events"] = ["(Event log requires auragrid-py SDK)"]
 
             self.finished.emit(result)
         except Exception as exc:

@@ -26,6 +26,7 @@ class ConfigLoader:
         manifest_metadata: Optional[Dict[str, Any]] = None,
         config_file_path: Optional[Path] = None,
         allow_missing: bool = False,
+        cell_config: Optional[Any] = None,
     ):
         """
         Initialize config loader.
@@ -34,10 +35,12 @@ class ConfigLoader:
             manifest_metadata: Configuration from AuraGrid manifest
             config_file_path: Path to auraconfig.yaml file
             allow_missing: If True, don't fail if config not found
+            cell_config: Optional injected auragrid.AsyncCellConfiguration instance
         """
         self.manifest_metadata = manifest_metadata or {}
         self.config_file_path = config_file_path
         self.allow_missing = allow_missing
+        self._cell_config: Optional[Any] = cell_config
         self._watch_task: Optional[asyncio.Task] = None
         self._current_loader: Optional[AuraRouterConfigLoader] = None
         self._grid_config_available: bool = False
@@ -143,19 +146,31 @@ class ConfigLoader:
             Requires AuraGrid SDK to be installed. If SDK is not available,
             subscription is silently skipped.
         """
-        # Check if SDK is available
-        try:
-            import importlib
-
-            importlib.import_module("auragrid.sdk.cell")
+        # Resolve auragrid-py AsyncCellConfiguration (injected or via IPC env)
+        if self._cell_config is not None:
             self._grid_config_available = True
-        except ImportError:
-            logger.warning(
-                "AuraGrid SDK not found — running in standalone mode. "
-                "Grid config subscription will not be available."
-            )
-            self._grid_config_available = False
-            return
+        else:
+            try:
+                from auragrid import AsyncCellConfiguration, AsyncGridContext, IpcOptions
+
+                _ = AsyncCellConfiguration  # verify symbol availability
+                if os.environ.get("AURAGRID_IPC_PORT") and os.environ.get("AURAGRID_IPC_TOKEN"):
+                    ctx = AsyncGridContext(IpcOptions.from_env())
+                    self._cell_config = ctx.cell_config
+                    self._grid_config_available = True
+                else:
+                    logger.debug(
+                        "AuraGrid IPC env vars not set — running config loader in standalone mode."
+                    )
+                    self._grid_config_available = False
+                    return
+            except ImportError:
+                logger.warning(
+                    "AuraGrid SDK not found — running in standalone mode. "
+                    "Grid config subscription will not be available."
+                )
+                self._grid_config_available = False
+                return
 
         if self._watch_task is None:
             self._watch_task = asyncio.create_task(self._watch_config_changes(callback))
@@ -175,12 +190,17 @@ class ConfigLoader:
             callback: Function to call when config changes
         """
         try:
-            from auragrid.sdk.cell import get_cell_config
+            cell_config = self._cell_config
+            if cell_config is None:
+                from auragrid import AsyncGridContext, IpcOptions
 
-            cell_config = await get_cell_config()
+                cell_config = AsyncGridContext(IpcOptions.from_env()).cell_config
+
             logger.info("Watching AuraGrid cell config for 'aurarouter' changes")
 
-            async for change in cell_config.watch_async("aurarouter"):
+            async for change in cell_config.watch("aurarouter"):
+                if not isinstance(change, dict):
+                    continue
                 logger.debug(f"Config change detected: {list(change.keys())}")
                 
                 # Merge the change into manifest_metadata
@@ -265,10 +285,16 @@ class ConfigLoader:
         """
         if self._grid_config_available:
             try:
-                from auragrid.sdk.cell import get_cell_config
-                cell_config = await get_cell_config()
-                # Update the cell config under the 'aurarouter' namespace
-                await cell_config.update_async({"aurarouter": {key: value}})
+                cell_config = self._cell_config
+                if cell_config is None:
+                    from auragrid import AsyncGridContext, IpcOptions
+
+                    cell_config = AsyncGridContext(IpcOptions.from_env()).cell_config
+
+                existing = await cell_config.get("aurarouter")
+                merged = dict(existing) if isinstance(existing, dict) else {}
+                merged[key] = value
+                await cell_config.set("aurarouter", merged)
                 logger.info(f"Pushed config change for '{key}' to AuraGrid cell config.")
                 return
             except Exception as e:

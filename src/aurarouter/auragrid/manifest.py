@@ -1,10 +1,8 @@
 """
 AuraGrid manifest management for AuraRouter.
 
-Builds AppManifest-compatible dicts matching C# schema:
-  AppManifest → MasDefinition → PythonMasConfig
-
-Field names use PascalCase to match C# [JsonPropertyName] defaults.
+Builds AppManifest-compatible dicts matching auragrid-api app.manifest.schema.json:
+  AppManifest -> MasDefinition -> PythonMasConfig (camelCase keys)
 """
 
 import json
@@ -37,9 +35,9 @@ def _get_version() -> str:
 class ManifestBuilder:
     """Build AuraGrid AppManifest dicts for AuraRouter.
 
-    Output matches C# AppManifest record (PascalCase field names):
-    - AppId, Name, Version, Description
-    - Services: list of MasDefinition (MasId, DisplayName, Mode, Runtime, PythonConfig)
+    Output conforms to auragrid-api/schemas/app.manifest.schema.json (camelCase):
+    - appId, name, version, description
+    - services: list of MasDefinition (masId, displayName, mode, runtime, pythonConfig)
     """
 
     def __init__(
@@ -60,35 +58,37 @@ class ManifestBuilder:
         mode: str = "Distributed",
         script_path: str = "src/aurarouter/__main__.py",
         arguments: str = "--config auraconfig.yaml",
-        managed_venv_name: str = "aurarouter",
+        managed_venv: Optional[str] = None,
+        managed_venv_name: Optional[str] = None,
         requirements_file: str = "requirements.txt",
     ) -> "ManifestBuilder":
         """Add a MAS service definition."""
+        venv = managed_venv or managed_venv_name or "aurarouter"
         self.services.append({
-            "MasId": mas_id,
-            "DisplayName": display_name,
-            "Mode": mode,
-            "Runtime": "Python",
-            "PythonConfig": {
-                "ScriptPath": script_path,
-                "Arguments": arguments,
-                "WorkingDirectory": ".",
-                "ManagedVenvName": managed_venv_name,
-                "RequirementsFile": requirements_file,
+            "masId": mas_id,
+            "displayName": display_name,
+            "mode": mode,
+            "runtime": "Python",
+            "pythonConfig": {
+                "scriptPath": script_path,
+                "arguments": arguments,
+                "workingDirectory": ".",
+                "managedVenv": venv,
+                "requirementsFile": requirements_file,
             },
         })
         return self
 
     def build(self) -> Dict[str, Any]:
-        """Build the AppManifest dictionary (PascalCase, C#-compatible)."""
+        """Build the AppManifest dictionary conforming to app.manifest.schema.json."""
         return {
-            "AppId": self.app_id,
-            "Name": self.name,
-            "Version": self.version,
-            "Description": "Multi-model routing fabric for local and cloud LLMs",
-            "IsDefault": True,
-            "Services": self.services,
-            "GuiEntryPoints": [],
+            "appId": self.app_id,
+            "name": self.name,
+            "version": self.version,
+            "description": "Multi-model routing fabric for local and cloud LLMs",
+            "isDefault": True,
+            "services": self.services,
+            "guiEntryPoints": [],
         }
 
     def to_json(self, indent: int = 2) -> str:

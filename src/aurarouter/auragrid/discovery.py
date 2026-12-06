@@ -6,8 +6,9 @@ provides health checking, caching, and retry logic.
 """
 
 import asyncio
+import os
 import time
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 import httpx
 
@@ -19,15 +20,24 @@ logger = get_logger("AuraRouter.Discovery")
 class OllamaDiscovery:
     """Discovers and monitors Ollama endpoints from AuraGrid cell membership."""
 
-    def __init__(self, default_endpoint: str = "http://localhost:11434"):
+    def __init__(
+        self,
+        default_endpoint: str = "http://localhost:11434",
+        cell_membership: Optional[Any] = None,
+        poll_interval: float = 5.0,
+    ):
         """
         Initialize endpoint discovery.
 
         Args:
             default_endpoint: Fallback endpoint when grid discovery fails
+            cell_membership: Optional injected auragrid.AsyncCellMembership instance
+            poll_interval: Interval in seconds between membership polls
         """
         self._endpoints: List[str] = []
         self._default_endpoint = default_endpoint
+        self._cell_membership: Optional[Any] = cell_membership
+        self._poll_interval = poll_interval
         self._discover_task: Optional[asyncio.Task] = None
         self._watch_tasks: List[asyncio.Task] = []
         self._retry_delay = 5.0  # Start with 5s
@@ -65,31 +75,51 @@ class OllamaDiscovery:
         """
         while True:
             try:
-                from auragrid.sdk.cell import get_cell_membership
-                
+                cell_membership = self._cell_membership
+                if cell_membership is None:
+                    from auragrid import AsyncCellMembership, AsyncGridContext, IpcOptions
+
+                    _ = AsyncCellMembership
+                    if not (os.environ.get("AURAGRID_IPC_PORT") and os.environ.get("AURAGRID_IPC_TOKEN")):
+                        self._grid_available = False
+                        self._endpoints = [self._default_endpoint] if self._default_endpoint else []
+                        break
+                    cell_membership = AsyncGridContext(IpcOptions.from_env()).cell_membership
+
                 self._grid_available = True
-                cell_membership = await get_cell_membership()
                 logger.info("Connected to AuraGrid cell membership")
-                
+
                 # Reset retry delay on successful connection
                 self._retry_delay = 5.0
 
-                async for members in cell_membership.watch_async():
+                while True:
+                    members = await cell_membership.get_members()
                     new_endpoints = []
                     for member in members:
-                        # Extract Ollama service endpoints
+                        services = None
                         if hasattr(member, "services") and isinstance(member.services, dict):
-                            if "ollama" in member.services:
-                                service = member.services["ollama"]
-                                endpoint = service.get("endpoint") if isinstance(service, dict) else None
+                            services = member.services
+                        elif hasattr(member, "metadata") and isinstance(member.metadata, dict):
+                            services = member.metadata.get("services") or member.metadata
+
+                        if isinstance(services, dict):
+                            if "ollama" in services:
+                                service = services["ollama"]
+                                endpoint = service.get("endpoint") if isinstance(service, dict) else (
+                                    service if isinstance(service, str) else None
+                                )
                                 if endpoint:
                                     new_endpoints.append(endpoint)
                                     logger.debug(f"Discovered Ollama endpoint: {endpoint}")
-                    
-                    # Update endpoints atomically
+                            elif isinstance(services.get("ollama_endpoint"), str):
+                                ep = services["ollama_endpoint"]
+                                new_endpoints.append(ep)
+                                logger.debug(f"Discovered Ollama endpoint: {ep}")
+
                     self._endpoints = new_endpoints
                     self._invalidate_cache()
                     logger.info(f"Updated endpoints: {len(new_endpoints)} available")
+                    await asyncio.sleep(self._poll_interval)
 
             except ImportError:
                 # AuraGrid SDK not available
