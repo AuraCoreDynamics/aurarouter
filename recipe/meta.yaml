@@ -20,11 +20,13 @@ build:
 requirements:
   host:
     - python >=3.12
+    - pydantic >=2.0
     - pip
     - setuptools >=61.0
     - wheel
   run:
     - python >=3.12
+    - pydantic >=2.0
     - httpx
     - pyyaml
     - onnxruntime >=1.17.0
@@ -49,3 +51,4 @@ about:
 extra:
   recipe-maintainers:
     - auracoredynamics
+

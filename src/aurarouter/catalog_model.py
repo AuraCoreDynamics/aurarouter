@@ -28,6 +28,13 @@ class PolicySpec(TypedDict, total=False):
     rules: list[dict[str, Any]]
     enforcement_level: str  # e.g., "strict", "audit", "warn"
 
+class SkillSpec(TypedDict, total=False):
+    skill_path: str
+    repo: str
+    triggers: list[str]
+    mcp_dependencies: list[str]
+    entrypoint: str
+
 class ArtifactKind(str, Enum):
     MODEL = "model"
     SERVICE = "service"
@@ -36,6 +43,7 @@ class ArtifactKind(str, Enum):
     COMPUTE_BACKEND = "compute_backend"
     PROVIDER = "provider"
     POLICY = "policy"
+    SKILL = "skill"
 
 
 @dataclass

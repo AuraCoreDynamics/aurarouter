@@ -28,6 +28,20 @@ class TestFromDictParsing:
         a = CatalogArtifact.from_dict("x", {"kind": "analyzer", "display_name": "X"})
         assert a.kind is ArtifactKind.ANALYZER
 
+    def test_kind_skill_produces_enum(self):
+        a = CatalogArtifact.from_dict(
+            "my-skill",
+            {
+                "kind": "skill",
+                "display_name": "My Skill",
+                "skill_path": "skills/my-skill/SKILL.md",
+                "triggers": ["planning", "lint"],
+            },
+        )
+        assert a.kind is ArtifactKind.SKILL
+        assert a.spec["skill_path"] == "skills/my-skill/SKILL.md"
+        assert a.spec["triggers"] == ["planning", "lint"]
+
     def test_missing_kind_defaults_to_model(self):
         """from_dict with no 'kind' key defaults to MODEL."""
         a = CatalogArtifact.from_dict("x", {"display_name": "X"})
@@ -65,8 +79,8 @@ class TestFromDictParsing:
 
 class TestToDictBehaviour:
     def test_round_trip_preserves_kind(self):
-        """Kind survives a to_dict -> from_dict cycle for all three kinds."""
-        for kind_str in ("model", "service", "analyzer"):
+        """Kind survives a to_dict -> from_dict cycle for catalog kinds."""
+        for kind_str in ("model", "service", "analyzer", "skill"):
             original = CatalogArtifact.from_dict(
                 "rt", {"kind": kind_str, "display_name": "RT"},
             )

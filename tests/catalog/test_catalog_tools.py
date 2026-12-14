@@ -112,6 +112,27 @@ class TestCatalogRegisterArtifact:
         assert artifact["specialized_model_id"] == "auraxlm:coding:phi3-coder"
         assert artifact["updated_at"] == "2026-10-27T00:00:00Z"
 
+    def test_register_and_list_skill(self):
+        cfg = _make_config()
+        result = json.loads(catalog_register_artifact(
+            cfg,
+            artifact_id="skill-deploy",
+            kind="skill",
+            display_name="Deploy Skill",
+            description="Deploy apps cleanly",
+            tags=["deploy", "packaging"],
+            skill_path="/opt/skills/deploy/SKILL.md",
+            mcp_dependencies=["svc-deployer"],
+        ))
+        assert result["success"] is True
+        assert result["kind"] == "skill"
+
+        listed = json.loads(catalog_list_artifacts(cfg, kind="skill"))
+        assert len(listed) == 1
+        assert listed[0]["artifact_id"] == "skill-deploy"
+        assert listed[0]["skill_path"] == "/opt/skills/deploy/SKILL.md"
+        assert listed[0]["mcp_dependencies"] == ["svc-deployer"]
+
 
 
 # ------------------------------------------------------------------
