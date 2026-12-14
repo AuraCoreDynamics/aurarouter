@@ -54,6 +54,8 @@ from aurarouter.mcp_tools import (
     benchmarks_model as _benchmarks_model,
     benchmarks_compare as _benchmarks_compare,
     benchmarks_pareto as _benchmarks_pareto,
+    fabric_telemetry as _fabric_telemetry,
+    negotiate_budget as _negotiate_budget,
 )
 from aurarouter.savings.budget import BudgetManager
 from aurarouter.savings.pricing import CostEngine, ModelPrice, PricingCatalog
@@ -295,6 +297,8 @@ _MCP_TOOL_DEFAULTS: dict[str, bool] = {
     "aurarouter.routing.stack_status": True,
     "aurarouter.routing.explain": True,
     "aurarouter.routing.recommend_for_taskgroup": True,
+    "aurarouter.fmoe.negotiate_budget": True,
+    "aurarouter.fmoe.telemetry": True,
 }
 
 
@@ -1049,6 +1053,52 @@ def create_mcp_server(config: ConfigLoader) -> FastMCP:
             """Calculate hardware-constrained capability vs VRAM Pareto-optimal efficiency frontier."""
             vram_limit = float(max_vram_gb) if max_vram_gb > 0.0 else None
             return _benchmarks_pareto(metric=metric, max_vram_gb=vram_limit, quant=quant)
+
+    if _is_enabled("aurarouter.fmoe.negotiate_budget"):
+        @mcp.tool(name="aurarouter.fmoe.negotiate_budget")
+        def fmoe_negotiate_budget_tool(
+            role: str = "coding",
+            model_id: str = "",
+            requested_input_tokens: int = 0,
+            reserved_output_tokens: int = -1,
+            safety_margin_ratio: float = -1.0,
+            parallel_lanes: int = 1,
+            prefer_local: bool = False,
+            route_profile: str = "",
+        ) -> str:
+            """Negotiate bounded token headroom and concurrency slots for an FMoE lane."""
+            res_out = reserved_output_tokens if reserved_output_tokens >= 0 else None
+            margin = (
+                safety_margin_ratio
+                if math.isfinite(safety_margin_ratio) and safety_margin_ratio >= 0.0
+                else None
+            )
+            return _negotiate_budget(
+                fabric,
+                role=role,
+                model_id=model_id,
+                requested_input_tokens=max(0, requested_input_tokens),
+                reserved_output_tokens=res_out,
+                safety_margin_ratio=margin,
+                parallel_lanes=max(1, parallel_lanes),
+                prefer_local=prefer_local,
+                route_profile=route_profile,
+            )
+
+    if _is_enabled("aurarouter.fmoe.telemetry"):
+        @mcp.tool(name="aurarouter.fmoe.telemetry")
+        def fmoe_telemetry_tool() -> str:
+            """Return bounded, zero-daemon FMoE telemetry and active route-profile summary."""
+            return _fabric_telemetry(fabric)
+
+    @mcp.custom_route("/api/fmoe/telemetry", methods=["GET"])
+    async def http_fmoe_telemetry(request: Request) -> Response:
+        """HTTP endpoint returning bounded FMoE telemetry and active route-profile summary."""
+        raw = _fabric_telemetry(fabric)
+        try:
+            return JSONResponse(_json.loads(raw))
+        except _json.JSONDecodeError:
+            return JSONResponse({"error": "Internal serialization error"}, status_code=500)
 
     @mcp.custom_route("/api/ratelimit/status", methods=["GET"])
     async def http_ratelimit_status(request: Request) -> Response:

@@ -93,6 +93,109 @@ class BudgetedPrompt:
     was_elided: bool
 
 
+@dataclass(frozen=True)
+class LaneBudgetAllocation:
+    """Domain-agnostic token reservation and headroom allocation for an FMoE lane."""
+
+    lane_id: str
+    model_limit: int
+    reserved_output_tokens: int
+    safety_margin_tokens: int
+    remaining_input_headroom: int
+    parallel_lanes: int
+    per_lane_input_budget: int
+    route_profile: str = "standard"
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "model_limit", max(0, int(self.model_limit)))
+        object.__setattr__(
+            self, "reserved_output_tokens", max(0, int(self.reserved_output_tokens))
+        )
+        object.__setattr__(
+            self, "safety_margin_tokens", max(0, int(self.safety_margin_tokens))
+        )
+        object.__setattr__(
+            self, "remaining_input_headroom", max(0, int(self.remaining_input_headroom))
+        )
+        object.__setattr__(self, "parallel_lanes", max(1, int(self.parallel_lanes)))
+        object.__setattr__(
+            self, "per_lane_input_budget", max(0, int(self.per_lane_input_budget))
+        )
+        profile = str(self.route_profile or "standard").strip().lower()
+        object.__setattr__(
+            self,
+            "route_profile",
+            profile if profile in ("standard", "monolithic") else "standard",
+        )
+
+
+def compute_lane_budget(
+    *,
+    lane_id: str = "",
+    model_cfg: dict[str, Any] | None = None,
+    requested_input_tokens: int = 0,
+    reserved_output_tokens: int = 1024,
+    safety_margin_ratio: float = 0.10,
+    parallel_lanes: int = 1,
+    route_profile: str = "standard",
+    default_context_limit: int = 8192,
+) -> LaneBudgetAllocation:
+    """Compute bounded per-lane token budget and remaining input headroom.
+
+    Enforces ``max(0, ...)`` clamping on all token/headroom counts, validates
+    ``math.isfinite()`` on ratios, and forces ``parallel_lanes=1`` when
+    ``route_profile == "monolithic"``.
+    """
+    norm_profile = str(route_profile or "standard").strip().lower()
+    if norm_profile not in ("standard", "monolithic"):
+        norm_profile = "standard"
+
+    resolved_limit = resolve_effective_context_limit(model_cfg)
+    if resolved_limit <= 0:
+        resolved_limit = max(0, int(default_context_limit))
+
+    req_in = max(0, int(requested_input_tokens))
+    res_out = max(0, int(reserved_output_tokens))
+
+    if isinstance(safety_margin_ratio, bool) or not isinstance(
+        safety_margin_ratio, (int, float)
+    ):
+        margin = 0.10
+    else:
+        f_margin = float(safety_margin_ratio)
+        margin = min(0.85, max(0.0, f_margin)) if math.isfinite(f_margin) else 0.10
+
+    eff_lanes = 1 if norm_profile == "monolithic" else max(1, int(parallel_lanes))
+
+    if resolved_limit <= 0:
+        return LaneBudgetAllocation(
+            lane_id=str(lane_id or ""),
+            model_limit=0,
+            reserved_output_tokens=res_out,
+            safety_margin_tokens=0,
+            remaining_input_headroom=0,
+            parallel_lanes=eff_lanes,
+            per_lane_input_budget=0,
+            route_profile=norm_profile,
+        )
+
+    margin_tokens = max(0, int(resolved_limit * margin))
+    usable_input = max(0, resolved_limit - res_out - margin_tokens)
+    per_lane_budget = max(0, usable_input // max(1, eff_lanes))
+    remaining_headroom = max(0, per_lane_budget - req_in)
+
+    return LaneBudgetAllocation(
+        lane_id=str(lane_id or ""),
+        model_limit=resolved_limit,
+        reserved_output_tokens=res_out,
+        safety_margin_tokens=margin_tokens,
+        remaining_input_headroom=remaining_headroom,
+        parallel_lanes=eff_lanes,
+        per_lane_input_budget=per_lane_budget,
+        route_profile=norm_profile,
+    )
+
+
 def _estimate_tokens(text: str, model_id: str = "") -> int:
     """Estimate token count using SessionProjector's estimator or deterministic fallback."""
     if not text:
@@ -654,3 +757,27 @@ class PreDispatchBudgeter:
         effective_reserved = min(reserved, int(total_limit * 0.35))
         usable = int(total_limit * (1.0 - safety_margin)) - effective_reserved
         return max(64, usable)
+
+    @staticmethod
+    def allocate_lane_budget(
+        *,
+        lane_id: str = "",
+        model_cfg: dict[str, Any] | None = None,
+        requested_input_tokens: int = 0,
+        reserved_output_tokens: int = 1024,
+        safety_margin_ratio: float = 0.10,
+        parallel_lanes: int = 1,
+        route_profile: str = "standard",
+        default_context_limit: int = 8192,
+    ) -> LaneBudgetAllocation:
+        """Convenience wrapper around :func:`compute_lane_budget`."""
+        return compute_lane_budget(
+            lane_id=lane_id,
+            model_cfg=model_cfg,
+            requested_input_tokens=requested_input_tokens,
+            reserved_output_tokens=reserved_output_tokens,
+            safety_margin_ratio=safety_margin_ratio,
+            parallel_lanes=parallel_lanes,
+            route_profile=route_profile,
+            default_context_limit=default_context_limit,
+        )

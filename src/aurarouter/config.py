@@ -1135,3 +1135,44 @@ class ConfigLoader:
 
         return normalize_system_guardrails_config(self.config)
 
+    def get_fmoe_config(self) -> dict:
+        """Return validated ``fmoe`` orchestration and ``monolithic`` route-profile settings."""
+        from aurarouter.routing_schema import normalize_fmoe_config
+
+        return normalize_fmoe_config(self.config)
+
+    def get_route_profile(self, override: str | None = None) -> str:
+        """Resolve active route profile ('standard' or 'monolithic')."""
+        from aurarouter.routing_schema import VALID_ROUTE_PROFILES
+
+        if isinstance(override, str):
+            cand = override.strip().lower()
+            if cand in VALID_ROUTE_PROFILES:
+                return cand
+        return self.get_fmoe_config()["route_profile"]
+
+    def resolve_monolithic_chain(
+        self,
+        role: str = "coding",
+        model_id: str | None = None,
+    ) -> list[str]:
+        """Return a single-model direct fallback chain for ``monolithic`` route execution."""
+        models = self.config.get("models", {})
+        if model_id and isinstance(models, dict) and model_id in models:
+            return [model_id]
+
+        chain = self.get_role_chain(role)
+        if chain:
+            return [chain[0]]
+
+        fallback_role = self.get_fmoe_config().get("monolithic_fallback_role", "coding")
+        for candidate_role in (fallback_role, "router"):
+            if candidate_role and candidate_role != role:
+                fb_chain = self.get_role_chain(candidate_role)
+                if fb_chain:
+                    return [fb_chain[0]]
+
+        if isinstance(models, dict) and models:
+            return [next(iter(models.keys()))]
+        return []
+

@@ -16,6 +16,7 @@ from aurarouter._logging import get_logger
 logger = get_logger("AuraRouter.RoutingSchema")
 
 VALID_ROUTING_STACK_MODES = {"off", "shadow", "active"}
+VALID_ROUTE_PROFILES = {"standard", "monolithic"}
 _FACTOR_NAME_ALIASES: dict[str, str] = {
     "capability": "capability",
     "headroom": "headroom",
@@ -777,6 +778,93 @@ def normalize_system_guardrails_config(
     return result
 
 
+def normalize_fmoe_config(
+    config_dict: dict[str, Any] | None,
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize optional ``fmoe`` (or ``execution.fmoe``) configuration."""
+    local_warnings: list[str] = [] if warnings is None else warnings
+    raw = config_dict.get("fmoe") if isinstance(config_dict, dict) else None
+    if raw is None and isinstance(config_dict, dict):
+        exec_cfg = config_dict.get("execution")
+        if isinstance(exec_cfg, dict):
+            raw = exec_cfg.get("fmoe")
+
+    if raw is not None and not isinstance(raw, dict):
+        local_warnings.append("fmoe must be a dict; falling back to defaults")
+        raw = {}
+    cfg = raw or {}
+
+    raw_profile = cfg.get("route_profile", "standard")
+    if isinstance(raw_profile, str):
+        route_profile = raw_profile.strip().lower()
+    else:
+        local_warnings.append(
+            f"fmoe.route_profile={raw_profile!r} is not a string; using default 'standard'"
+        )
+        route_profile = "standard"
+
+    if route_profile not in VALID_ROUTE_PROFILES:
+        local_warnings.append(
+            f"fmoe.route_profile={route_profile!r} is invalid; falling back to 'standard'"
+        )
+        route_profile = "standard"
+
+    raw_role = cfg.get("default_lane_role", "coding")
+    default_lane_role = (
+        raw_role.strip() if isinstance(raw_role, str) and raw_role.strip() else "coding"
+    )
+    raw_mono_role = cfg.get("monolithic_fallback_role", default_lane_role)
+    monolithic_fallback_role = (
+        raw_mono_role.strip()
+        if isinstance(raw_mono_role, str) and raw_mono_role.strip()
+        else default_lane_role
+    )
+
+    max_parallel_lanes = _coerce_int(
+        cfg.get("max_parallel_lanes"),
+        1,
+        "fmoe.max_parallel_lanes",
+        local_warnings,
+        min_val=1,
+        strict_positive=True,
+    )
+    lane_reserved = _coerce_int(
+        cfg.get("lane_reserved_output_tokens"),
+        1024,
+        "fmoe.lane_reserved_output_tokens",
+        local_warnings,
+        min_val=0,
+    )
+    lane_margin = _coerce_float(
+        cfg.get("lane_safety_margin_ratio"),
+        0.10,
+        "fmoe.lane_safety_margin_ratio",
+        local_warnings,
+        min_val=0.0,
+        max_val=0.85,
+    )
+
+    result = {
+        "route_profile": route_profile,
+        "default_lane_role": default_lane_role,
+        "monolithic_fallback_role": monolithic_fallback_role,
+        "max_parallel_lanes": max(1, 1 if max_parallel_lanes is None else max_parallel_lanes),
+        "lane_reserved_output_tokens": max(0, 1024 if lane_reserved is None else lane_reserved),
+        "lane_safety_margin_ratio": lane_margin,
+        "prefer_local": _coerce_bool(
+            cfg.get("prefer_local"), False, "fmoe.prefer_local", local_warnings
+        ),
+        "telemetry_enabled": _coerce_bool(
+            cfg.get("telemetry_enabled"), True, "fmoe.telemetry_enabled", local_warnings
+        ),
+    }
+    if warnings is None:
+        for w in local_warnings:
+            logger.warning("config schema warning: %s", w)
+    return result
+
+
 def validate_v2_routing_config(config_dict: dict[str, Any] | None) -> RoutingConfigValidation:
     """Validate all v2.1/v2.2 routing configuration sections (warn-only)."""
     warnings: list[str] = []
@@ -793,6 +881,7 @@ def validate_v2_routing_config(config_dict: dict[str, Any] | None) -> RoutingCon
     normalize_scorer_config(config_dict, warnings=warnings)
     normalize_resilience_config(config_dict, warnings=warnings)
     normalize_system_guardrails_config(config_dict, warnings=warnings)
+    normalize_fmoe_config(config_dict, warnings=warnings)
     return RoutingConfigValidation(
         valid=(len(errors) == 0 and len(warnings) == 0),
         warnings=warnings,

@@ -40,7 +40,11 @@ CREATE TABLE IF NOT EXISTS usage (
     fallback_hop INTEGER NOT NULL DEFAULT 0,
     hard_routed INTEGER NOT NULL DEFAULT 0,
     tokens_saved_compression INTEGER NOT NULL DEFAULT 0,
-    actual_cost_usd REAL NOT NULL DEFAULT 0.0
+    actual_cost_usd REAL NOT NULL DEFAULT 0.0,
+    lane_id TEXT NOT NULL DEFAULT '',
+    route_profile TEXT NOT NULL DEFAULT '',
+    lane_budget_tokens INTEGER NOT NULL DEFAULT 0,
+    lane_headroom_tokens INTEGER NOT NULL DEFAULT 0
 )
 """
 
@@ -55,6 +59,10 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("hard_routed", "INTEGER NOT NULL DEFAULT 0"),
     ("tokens_saved_compression", "INTEGER NOT NULL DEFAULT 0"),
     ("actual_cost_usd", "REAL NOT NULL DEFAULT 0.0"),
+    ("lane_id", "TEXT NOT NULL DEFAULT ''"),
+    ("route_profile", "TEXT NOT NULL DEFAULT ''"),
+    ("lane_budget_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("lane_headroom_tokens", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 _INSERT_SQL = (
@@ -63,8 +71,9 @@ _INSERT_SQL = (
     "input_tokens, output_tokens, elapsed_s, success, is_cloud, "
     "simulated_cost_avoided, complexity_score, "
     "cached_input_tokens, cache_creation_tokens, reasoning_tokens, "
-    "request_id, fallback_hop, hard_routed, tokens_saved_compression, actual_cost_usd) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "request_id, fallback_hop, hard_routed, tokens_saved_compression, actual_cost_usd, "
+    "lane_id, route_profile, lane_budget_tokens, lane_headroom_tokens) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 
 _SELECT_COLS = (
@@ -72,7 +81,8 @@ _SELECT_COLS = (
     "input_tokens, output_tokens, elapsed_s, success, is_cloud, "
     "simulated_cost_avoided, complexity_score, "
     "cached_input_tokens, cache_creation_tokens, reasoning_tokens, "
-    "request_id, fallback_hop, hard_routed, tokens_saved_compression, actual_cost_usd"
+    "request_id, fallback_hop, hard_routed, tokens_saved_compression, actual_cost_usd, "
+    "lane_id, route_profile, lane_budget_tokens, lane_headroom_tokens"
 )
 
 
@@ -82,10 +92,31 @@ def _atexit_close(ref: weakref.ref[UsageStore]) -> None:
         store.close()
 
 
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 def _apply_routing_context(usage: UsageRecord, routing_context: Optional[Any]) -> None:
     if routing_context is not None:
         usage.simulated_cost_avoided = getattr(routing_context, "simulated_cost_avoided", 0.0)
         usage.complexity_score = getattr(routing_context, "complexity_score", 0)
+        meta = getattr(routing_context, "metadata", None)
+        if isinstance(meta, dict):
+            lane_ctx = meta.get("lane_context")
+            if isinstance(lane_ctx, dict):
+                if not getattr(usage, "lane_id", ""):
+                    setattr(usage, "lane_id", str(lane_ctx.get("lane_id") or lane_ctx.get("lane") or ""))
+                if not getattr(usage, "route_profile", "") and lane_ctx.get("route_profile"):
+                    setattr(usage, "route_profile", str(lane_ctx["route_profile"]))
+                if not getattr(usage, "lane_budget_tokens", 0) and "lane_budget_tokens" in lane_ctx:
+                    setattr(usage, "lane_budget_tokens", _safe_nonneg_int(lane_ctx["lane_budget_tokens"]))
+                if not getattr(usage, "lane_headroom_tokens", 0) and "lane_headroom_tokens" in lane_ctx:
+                    setattr(usage, "lane_headroom_tokens", _safe_nonneg_int(lane_ctx["lane_headroom_tokens"]))
 
 
 def _record_to_tuple(usage: UsageRecord) -> tuple[Any, ...]:
@@ -110,6 +141,10 @@ def _record_to_tuple(usage: UsageRecord) -> tuple[Any, ...]:
         int(usage.hard_routed),
         usage.tokens_saved_compression,
         usage.actual_cost_usd,
+        str(getattr(usage, "lane_id", "") or ""),
+        str(getattr(usage, "route_profile", "") or ""),
+        _safe_nonneg_int(getattr(usage, "lane_budget_tokens", 0)),
+        _safe_nonneg_int(getattr(usage, "lane_headroom_tokens", 0)),
     )
 
 

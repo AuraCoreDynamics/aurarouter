@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import threading
 import uuid
 from pathlib import Path
@@ -11,6 +12,23 @@ from typing import Any
 from aurarouter._logging import get_logger
 
 logger = get_logger("AuraRouter.TraceLogger")
+
+
+def _sanitize_lane_payload(data: dict[str, Any]) -> dict[str, Any]:
+    """Clamp numeric lane/telemetry values safely without mutating caller dicts."""
+    cleaned: dict[str, Any] = {}
+    for key, val in data.items():
+        if isinstance(val, bool) or val is None:
+            cleaned[key] = val
+        elif isinstance(val, int):
+            cleaned[key] = max(0, val)
+        elif isinstance(val, float):
+            cleaned[key] = max(0.0, val) if math.isfinite(val) else 0.0
+        elif isinstance(val, dict):
+            cleaned[key] = _sanitize_lane_payload(val)
+        else:
+            cleaned[key] = val
+    return cleaned
 
 
 class TraceLogger:
@@ -58,6 +76,9 @@ class TraceLogger:
         stage_type: str,
         payload: dict[str, Any],
         trace_stateless_requests: bool | None = None,
+        *,
+        lane_context: dict[str, Any] | None = None,
+        route_profile: str | None = None,
     ) -> str | None:
         """Append a single execution stage to the session's trace file.
 
@@ -67,6 +88,8 @@ class TraceLogger:
             payload: JSON serializable dictionary containing the trace data.
             trace_stateless_requests: Optional per-call override to generate a
                 ``stateless-<hex>`` session ID when *session_id* is empty.
+            lane_context: Optional domain-agnostic FMoE lane metadata.
+            route_profile: Optional active route profile (e.g. 'standard', 'monolithic').
 
         Returns:
             The effective session ID written, or ``None`` if the stage was dropped.
@@ -82,8 +105,13 @@ class TraceLogger:
             session_id = f"stateless-{uuid.uuid4().hex[:12]}"
 
         trace_file = self._get_trace_file(session_id)
+        record: dict[str, Any] = {"stage_type": stage_type, "payload": payload}
+        if isinstance(lane_context, dict) and lane_context:
+            record["lane_context"] = _sanitize_lane_payload(lane_context)
+        if isinstance(route_profile, str) and route_profile.strip():
+            record["route_profile"] = route_profile.strip().lower()
         try:
-            serialized = json.dumps({"stage_type": stage_type, "payload": payload}) + "\n"
+            serialized = json.dumps(record) + "\n"
         except Exception as exc:
             logger.error("Failed to serialize trace stage %s: %s", stage_type, exc)
             return None
@@ -113,6 +141,26 @@ class TraceLogger:
 
         self._write_line(trace_file, serialized)
         return session_id
+
+    def log_fmoe_telemetry(
+        self,
+        session_id: str,
+        telemetry: dict[str, Any],
+        *,
+        lane_context: dict[str, Any] | None = None,
+        route_profile: str | None = None,
+        trace_stateless_requests: bool | None = None,
+    ) -> str | None:
+        """Log clamped FMoE telemetry and optional lane metadata to the session trace."""
+        safe_telemetry = _sanitize_lane_payload(telemetry if isinstance(telemetry, dict) else {})
+        return self.log_stage(
+            session_id,
+            "fmoe_telemetry",
+            safe_telemetry,
+            trace_stateless_requests=trace_stateless_requests,
+            lane_context=lane_context,
+            route_profile=route_profile,
+        )
 
     def flush(self, timeout: float = 2.0) -> None:
         """Wait for any queued asynchronous trace writes to hit disk."""

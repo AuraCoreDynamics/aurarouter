@@ -10,6 +10,7 @@ No PySide6 imports.  All public methods return typed dataclasses.
 from __future__ import annotations
 
 import logging
+import math
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -705,6 +706,9 @@ class AuraRouterAPI:
         images: Any = None,
         response_schema: dict | str | None = None,
         intent: Optional[str] = None,
+        *,
+        lane_context: dict[str, Any] | None = None,
+        route_profile: Optional[str] = None,
     ) -> "GenerateResult":
         """Execute a single generation call on a specific role.
 
@@ -743,6 +747,14 @@ class AuraRouterAPI:
             "json_mode": json_mode,
             "options": opts or None,
         }
+        if lane_context is not None:
+            exec_kwargs["lane_context"] = lane_context
+
+        active_profile = (
+            self._config.get_route_profile(route_profile)
+            if hasattr(self._config, "get_route_profile")
+            else "standard"
+        )
         if local_only:
             local_chain = self._fabric.get_local_chain(role)
             if not local_chain:
@@ -751,15 +763,79 @@ class AuraRouterAPI:
                     model_id="",
                     provider="",
                 )
-            exec_kwargs["chain_override"] = local_chain
+            exec_kwargs["chain_override"] = (
+                [local_chain[0]] if active_profile == "monolithic" else local_chain
+            )
+        elif active_profile == "monolithic" and hasattr(self._config, "resolve_monolithic_chain"):
+            mono_chain = self._config.resolve_monolithic_chain(role)
+            if mono_chain:
+                exec_kwargs["chain_override"] = mono_chain
 
         raw = self._fabric.execute(role, prompt, **exec_kwargs)
         if raw is None:
             return GenerateResult(text="", model_id="", provider="")
         if isinstance(raw, str):
             return GenerateResult(text=raw, model_id="", provider="")
-        # If fabric returns a GenerateResult natively
-        return raw  # type: ignore[return-value]
+        return raw
+
+    def get_route_profile(self, override: Optional[str] = None) -> str:
+        """Return the active route profile ('standard' or 'monolithic')."""
+        if hasattr(self._config, "get_route_profile"):
+            return self._config.get_route_profile(override)
+        return "standard"
+
+    def negotiate_budget(
+        self,
+        role: str = "coding",
+        *,
+        model_id: Optional[str] = None,
+        requested_input_tokens: int = 0,
+        reserved_output_tokens: Optional[int] = None,
+        safety_margin_ratio: Optional[float] = None,
+        parallel_lanes: int = 1,
+        prefer_local: bool = False,
+        route_profile: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Negotiate bounded token headroom and concurrency slots for an FMoE lane."""
+        active_profile = self.get_route_profile(route_profile)
+        eff_lanes = 1 if active_profile == "monolithic" else max(1, int(parallel_lanes))
+        raw = self._fabric.negotiate_budget(
+            role=role,
+            model_id=model_id,
+            requested_input_tokens=max(0, int(requested_input_tokens)),
+            reserved_output_tokens=reserved_output_tokens,
+            safety_margin_ratio=safety_margin_ratio,
+            parallel_lanes=eff_lanes,
+            prefer_local=prefer_local,
+        )
+        sanitized: dict[str, Any] = {}
+        for k, v in (raw if isinstance(raw, dict) else {}).items():
+            if isinstance(v, bool) or v is None:
+                sanitized[k] = v
+            elif isinstance(v, int):
+                sanitized[k] = max(0, v)
+            elif isinstance(v, float):
+                sanitized[k] = max(0.0, v) if math.isfinite(v) else 0.0
+            else:
+                sanitized[k] = v
+        sanitized["route_profile"] = active_profile
+        return sanitized
+
+    def get_fabric_telemetry(self) -> dict[str, Any]:
+        """Return bounded, zero-daemon FMoE telemetry summary from ComputeFabric."""
+        raw = self._fabric.get_fabric_telemetry()
+        sanitized: dict[str, Any] = {}
+        for k, v in (raw if isinstance(raw, dict) else {}).items():
+            if isinstance(v, bool) or v is None:
+                sanitized[k] = v
+            elif isinstance(v, int):
+                sanitized[k] = max(0, v)
+            elif isinstance(v, float):
+                sanitized[k] = max(0.0, v) if math.isfinite(v) else 0.0
+            else:
+                sanitized[k] = v
+        sanitized["route_profile"] = self.get_route_profile()
+        return sanitized
 
     async def execute_direct_stream(
         self,

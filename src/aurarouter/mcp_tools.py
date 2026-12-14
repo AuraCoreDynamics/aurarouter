@@ -2603,3 +2603,69 @@ def benchmarks_pareto(
         return json.dumps(pts, indent=2)
     except Exception as exc:
         return json.dumps({"error": str(exc)}, indent=2)
+
+
+def _clamp_telemetry_dict(data: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in data.items():
+        if isinstance(v, bool) or v is None:
+            out[k] = v
+        elif isinstance(v, int):
+            out[k] = max(0, v)
+        elif isinstance(v, float):
+            out[k] = max(0.0, v) if math.isfinite(v) else 0.0
+        elif isinstance(v, dict):
+            out[k] = _clamp_telemetry_dict(v)
+        else:
+            out[k] = v
+    return out
+
+
+def negotiate_budget(
+    fabric: "ComputeFabric",
+    *,
+    role: str = "coding",
+    model_id: str = "",
+    requested_input_tokens: int = 0,
+    reserved_output_tokens: int | None = None,
+    safety_margin_ratio: float | None = None,
+    parallel_lanes: int = 1,
+    prefer_local: bool = False,
+    route_profile: str = "",
+) -> str:
+    """Negotiate bounded token headroom and concurrency slots for an FMoE lane."""
+    cfg = getattr(fabric, "config", None) or getattr(fabric, "_config", None)
+    active_profile = (
+        cfg.get_route_profile(route_profile or None)
+        if cfg is not None and hasattr(cfg, "get_route_profile")
+        else "standard"
+    )
+    eff_lanes = 1 if active_profile == "monolithic" else max(1, int(parallel_lanes))
+    raw = fabric.negotiate_budget(
+        role=role,
+        model_id=model_id or None,
+        requested_input_tokens=max(0, int(requested_input_tokens)),
+        reserved_output_tokens=(
+            max(0, int(reserved_output_tokens)) if reserved_output_tokens is not None else None
+        ),
+        safety_margin_ratio=safety_margin_ratio,
+        parallel_lanes=eff_lanes,
+        prefer_local=bool(prefer_local),
+    )
+    payload = _clamp_telemetry_dict(raw if isinstance(raw, dict) else {})
+    payload["route_profile"] = active_profile
+    return json.dumps(payload, indent=2)
+
+
+def fabric_telemetry(fabric: "ComputeFabric") -> str:
+    """Return bounded, zero-daemon FMoE telemetry and active route-profile summary."""
+    cfg = getattr(fabric, "config", None) or getattr(fabric, "_config", None)
+    active_profile = (
+        cfg.get_route_profile()
+        if cfg is not None and hasattr(cfg, "get_route_profile")
+        else "standard"
+    )
+    raw = fabric.get_fabric_telemetry()
+    payload = _clamp_telemetry_dict(raw if isinstance(raw, dict) else {})
+    payload["route_profile"] = active_profile
+    return json.dumps(payload, indent=2)
