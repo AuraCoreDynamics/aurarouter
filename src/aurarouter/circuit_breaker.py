@@ -13,6 +13,7 @@ State machine:
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from datetime import datetime, timezone
@@ -109,6 +110,41 @@ class CircuitBreaker:
             if self._last_failure_time is None:
                 return None
             return time.monotonic() - self._last_failure_time
+
+    def remaining_reset_seconds(self) -> float:
+        """Return remaining monotonic seconds before an open circuit may probe."""
+        with self._lock:
+            if self._state == "closed" or self._last_failure_time is None:
+                return 0.0
+            elapsed = time.monotonic() - self._last_failure_time
+            return max(0.0, self._reset_timeout - elapsed)
+
+    def cooldown_expires_monotonic(self) -> float | None:
+        """Return the monotonic deadline when an open circuit's cooldown expires, or None."""
+        with self._lock:
+            if self._state != "open" or self._last_failure_time is None:
+                return None
+            deadline = self._last_failure_time + self._reset_timeout
+            if deadline <= time.monotonic():
+                return None
+            return deadline
+
+    def restore_cooldown(self, remaining_s: float) -> None:
+        """Hydrate an open-circuit cooldown from a persisted remaining duration."""
+        if not math.isfinite(remaining_s) or remaining_s <= 0.0:
+            return
+        with self._lock:
+            if self._reset_timeout <= 0.0:
+                return
+            clamped = min(float(remaining_s), float(self._reset_timeout))
+            now_mono = time.monotonic()
+            self._last_failure_time = now_mono - (self._reset_timeout - clamped)
+            self._last_failure_utc = datetime.now(timezone.utc)
+            self._state = "open"
+            self._half_open_granted = False
+            self._consecutive_failures = max(
+                self._consecutive_failures, self._failure_threshold
+            )
 
     def get_health_state(self):
         """Return ProviderHealthState DTO. Lazy import for standalone mode."""

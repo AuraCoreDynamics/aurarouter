@@ -104,10 +104,9 @@ class LlamaCppServerProvider(BaseProvider):
             "top_k": params.get("top_k", 40),
             "repeat_penalty": params.get("repeat_penalty", 1.1),
             "n_predict": params.get("n_predict", 2048),
+            "cache_prompt": bool(params.get("cache_prompt", True)),
             "stream": False,
         }
-        if "cache_prompt" in params:
-            payload["cache_prompt"] = bool(params["cache_prompt"])
 
         if return_tokens:
             payload["n_probs"] = 1
@@ -147,7 +146,14 @@ class LlamaCppServerProvider(BaseProvider):
                     top = p.get("probs", [{}])[0]
                     tokens_out.append(top.get("tok_id", 0))
                     prob_val = top.get("prob", 1.0)
-                    logprobs_out.append(math.log(prob_val) if prob_val > 0 else -100.0)
+                    logprobs_out.append(
+                        math.log(max(float(prob_val), 1e-30))
+                        if isinstance(prob_val, (int, float))
+                        and not isinstance(prob_val, bool)
+                        and math.isfinite(prob_val)
+                        and prob_val > 0
+                        else -100.0
+                    )
 
             return GenerateResult(
                 text=data.get("content", ""),
@@ -180,10 +186,9 @@ class LlamaCppServerProvider(BaseProvider):
             "messages": all_messages,
             "temperature": params.get("temperature", 0.7),
             "n_predict": params.get("n_predict", 4096),
+            "cache_prompt": bool(params.get("cache_prompt", True)),
             "stream": False,
         }
-        if "cache_prompt" in params:
-            payload["cache_prompt"] = bool(params["cache_prompt"])
         if return_tokens:
             payload["n_probs"] = 1
             payload["cache_prompt"] = True
@@ -227,7 +232,14 @@ class LlamaCppServerProvider(BaseProvider):
                         if "logprob" in item:
                             logprobs_out.append(item["logprob"])
                         else:
-                            logprobs_out.append(math.log(prob_val) if prob_val > 0 else -100.0)
+                            logprobs_out.append(
+                                math.log(max(float(prob_val), 1e-30))
+                                if isinstance(prob_val, (int, float))
+                                and not isinstance(prob_val, bool)
+                                and math.isfinite(prob_val)
+                                and prob_val > 0
+                                else -100.0
+                            )
 
             return GenerateResult(
                 text=text,
@@ -259,6 +271,7 @@ class LlamaCppServerProvider(BaseProvider):
                 "messages": [{"role": "user", "content": format_openai_content(prompt, images)}],
                 "temperature": params.get("temperature", 0.7),
                 "n_predict": params.get("n_predict", 4096),
+                "cache_prompt": bool(params.get("cache_prompt", True)),
                 "stream": True,
             }
             if response_schema is not None:
@@ -294,6 +307,7 @@ class LlamaCppServerProvider(BaseProvider):
             "top_k": params.get("top_k", 40),
             "repeat_penalty": params.get("repeat_penalty", 1.1),
             "n_predict": params.get("n_predict", 2048),
+            "cache_prompt": bool(params.get("cache_prompt", True)),
             "stream": True,
         }
         if response_schema is not None:
@@ -352,6 +366,7 @@ class LlamaCppServerProvider(BaseProvider):
             "top_k": params.get("top_k", 40),
             "repeat_penalty": params.get("repeat_penalty", 1.1),
             "n_predict": params.get("n_predict", 2048),
+            "cache_prompt": bool(params.get("cache_prompt", True)),
             "stream": True,
         }
         if response_schema is not None:
@@ -405,6 +420,7 @@ class LlamaCppServerProvider(BaseProvider):
             "messages": all_messages,
             "temperature": params.get("temperature", 0.7),
             "n_predict": params.get("n_predict", 4096),
+            "cache_prompt": bool(params.get("cache_prompt", True)),
             "stream": True,
         }
         if response_schema is not None:

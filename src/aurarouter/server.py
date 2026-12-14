@@ -1,5 +1,7 @@
 import json
+import math
 from pathlib import Path
+import re
 from typing import Any
 
 from mcp.server.fastmcp import FastMCP
@@ -72,18 +74,89 @@ def _build_savings_components(config: ConfigLoader):
     # UsageStore
     db_path_raw = savings_cfg.get("db_path")
     db_path = Path(db_path_raw) if db_path_raw else None
-    usage_store = UsageStore(db_path=db_path)
+    batch_size_raw = savings_cfg.get("batch_size", 64)
+    queue_size_raw = savings_cfg.get("max_queue_size", 10000)
+    batch_size = (
+        max(1, int(batch_size_raw))
+        if isinstance(batch_size_raw, (int, float)) and not isinstance(batch_size_raw, bool)
+        else 64
+    )
+    max_queue_size = (
+        max(1, int(queue_size_raw))
+        if isinstance(queue_size_raw, (int, float)) and not isinstance(queue_size_raw, bool)
+        else 10000
+    )
+    usage_store = UsageStore(
+        db_path=db_path,
+        max_queue_size=max_queue_size,
+        batch_size=batch_size,
+    )
 
-    # PricingCatalog
+    # PricingCatalog (including optional cache read/write pricing overrides)
+    overrides: dict[str, ModelPrice] = {}
     overrides_raw = config.get_pricing_overrides()
-    overrides = None
     if overrides_raw:
-        overrides = {
-            k: ModelPrice(v["input_per_million"], v["output_per_million"])
-            for k, v in overrides_raw.items()
-        }
+        for k, v in overrides_raw.items():
+            if not isinstance(v, dict):
+                continue
+            inp = float(v.get("input_per_million", 0.0))
+            out = float(v.get("output_per_million", 0.0))
+            cr_raw = v.get("cache_read_per_million")
+            cw_raw = v.get("cache_write_per_million")
+            overrides[k] = ModelPrice(
+                inp if math.isfinite(inp) else 0.0,
+                out if math.isfinite(out) else 0.0,
+                cache_read_per_million=(
+                    float(cr_raw)
+                    if isinstance(cr_raw, (int, float))
+                    and not isinstance(cr_raw, bool)
+                    and math.isfinite(float(cr_raw))
+                    else None
+                ),
+                cache_write_per_million=(
+                    float(cw_raw)
+                    if isinstance(cw_raw, (int, float))
+                    and not isinstance(cw_raw, bool)
+                    and math.isfinite(float(cw_raw))
+                    else None
+                ),
+            )
+
+    if hasattr(config, "get_model_cache_pricing") and hasattr(config, "get_all_model_ids"):
+        for model_id in config.get_all_model_ids():
+            cache_read, cache_write = config.get_model_cache_pricing(model_id)
+            if cache_read is not None or cache_write is not None:
+                inp_p, out_p = config.get_model_pricing(model_id)
+                existing = overrides.get(model_id)
+                eff_inp = (
+                    float(inp_p)
+                    if inp_p is not None and math.isfinite(float(inp_p))
+                    else (existing.input_per_million if existing else 0.0)
+                )
+                eff_out = (
+                    float(out_p)
+                    if out_p is not None and math.isfinite(float(out_p))
+                    else (existing.output_per_million if existing else 0.0)
+                )
+                eff_cr = (
+                    float(cache_read)
+                    if cache_read is not None and math.isfinite(float(cache_read))
+                    else (existing.cache_read_per_million if existing else None)
+                )
+                eff_cw = (
+                    float(cache_write)
+                    if cache_write is not None and math.isfinite(float(cache_write))
+                    else (existing.cache_write_per_million if existing else None)
+                )
+                overrides[model_id] = ModelPrice(
+                    eff_inp,
+                    eff_out,
+                    cache_read_per_million=eff_cr,
+                    cache_write_per_million=eff_cw,
+                )
+
     pricing_catalog = PricingCatalog(
-        overrides=overrides,
+        overrides=overrides or None,
         config_resolver=config.get_model_pricing,
     )
 
@@ -105,16 +178,17 @@ def _build_savings_components(config: ConfigLoader):
         privacy_auditor = PrivacyAuditor(custom_patterns=custom or None)
         privacy_store = PrivacyStore(db_path=db_path)
 
-    # BudgetManager
+    # CostEngine + optional BudgetManager
+    cost_engine = CostEngine(pricing_catalog, usage_store)
     budget_cfg = config.get_budget_config()
     budget_manager = None
     if budget_cfg.get("enabled", False):
-        cost_engine = CostEngine(pricing_catalog, usage_store)
         budget_manager = BudgetManager(cost_engine, budget_cfg)
 
     return {
         "usage_store": usage_store,
         "pricing_catalog": pricing_catalog,
+        "cost_engine": cost_engine,
         "privacy_auditor": privacy_auditor,
         "privacy_store": privacy_store,
         "budget_manager": budget_manager,
@@ -127,6 +201,78 @@ def _build_triage_router(config: ConfigLoader) -> TriageRouter | None:
     if not triage_cfg.get("enabled", False):
         return None
     return TriageRouter.from_config(triage_cfg)
+
+
+# Inbound MCP surface profiles (routing_only=4 tools, standard=10 tools, full=all).
+MCP_PROFILE_ALLOWLISTS: dict[str, frozenset[str] | None] = {
+    "routing_only": frozenset({
+        "route_task",
+        "local_inference",
+        "generate_code",
+        "list_models",
+    }),
+    "standard": frozenset({
+        "route_task",
+        "local_inference",
+        "generate_code",
+        "list_models",
+        "list_intents",
+        "aurarouter.routing.explain",
+        "aurarouter.routing.recommend_for_taskgroup",
+        "aurarouter.budget.status",
+        "aurarouter.ratelimit.status",
+        "aurarouter.sovereignty.status",
+    }),
+    "full": None,
+}
+
+
+def resolve_active_mcp_profile(config: ConfigLoader) -> str:
+    """Resolve active MCP profile from ConfigLoader ('routing_only', 'standard', or 'full')."""
+    if hasattr(config, "get_mcp_profile"):
+        profile = config.get_mcp_profile()
+        if profile in MCP_PROFILE_ALLOWLISTS:
+            return profile
+    return "full"
+
+
+def _compact_tool_description(text: str, max_chars: int = 160) -> str:
+    """Collapse a multi-paragraph tool description into a single concise sentence."""
+    if not text:
+        return ""
+    first_line = " ".join(text.strip().splitlines()).strip()
+    match = re.search(r"[.!?](?:\s|$)", first_line)
+    summary = first_line[: match.start() + 1] if match else first_line
+    if len(summary) > max_chars:
+        return summary[: max(1, max_chars - 3)].rstrip() + "..."
+    return summary
+
+
+def _clamp_unit_float(val: Any) -> float:
+    """Clamp a numeric value into [0.0, 1.0], returning 0.0 on non-finite/invalid input."""
+    if isinstance(val, bool) or val is None:
+        return 0.0
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return 0.0
+    if not math.isfinite(num):
+        return 0.0
+    return min(1.0, max(0.0, num))
+
+
+def _guard_reset_seconds(val: Any, default: float = 60.0) -> float:
+    """Guard rate-limit reset duration against non-finite or non-positive values."""
+    safe_default = max(1.0, float(default))
+    if isinstance(val, bool) or val is None:
+        return safe_default
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return safe_default
+    if not math.isfinite(num) or num <= 0.0:
+        return safe_default
+    return max(1.0, num)
 
 
 # Default enabled state for each MCP tool.
@@ -225,7 +371,17 @@ def create_mcp_server(config: ConfigLoader) -> FastMCP:
                     added, entry_name,
                 )
 
+    active_profile = resolve_active_mcp_profile(config)
+    profile_allowlist = MCP_PROFILE_ALLOWLISTS.get(active_profile)
+    tools_cfg = config.get_mcp_tools_config() if hasattr(config, "get_mcp_tools_config") else {}
+
     def _is_enabled(tool_name: str) -> bool:
+        if isinstance(tools_cfg, dict):
+            explicit = tools_cfg.get(tool_name)
+            if isinstance(explicit, dict) and "enabled" in explicit:
+                return bool(explicit["enabled"])
+        if profile_allowlist is not None:
+            return tool_name in profile_allowlist
         default = _MCP_TOOL_DEFAULTS.get(tool_name, True)
         return config.is_mcp_tool_enabled(tool_name, default=default)
 
@@ -479,200 +635,218 @@ def create_mcp_server(config: ConfigLoader) -> FastMCP:
         config.set_active_analyzer(default_analyzer.artifact_id)
 
     # --- Catalog MCP tools ---
-    @mcp.tool(name="aurarouter.catalog.list")
-    def catalog_list_artifacts(kind: str = "") -> str:
-        """List all artifacts in the unified catalog, optionally filtered
-        by kind (model, service, analyzer)."""
-        return _catalog_list_artifacts(config, kind=kind or None)
+    if _is_enabled("aurarouter.catalog.list"):
+        @mcp.tool(name="aurarouter.catalog.list")
+        def catalog_list_artifacts(kind: str = "") -> str:
+            """List all artifacts in the unified catalog, optionally filtered
+            by kind (model, service, analyzer)."""
+            return _catalog_list_artifacts(config, kind=kind or None)
 
-    @mcp.tool(name="aurarouter.catalog.get")
-    def catalog_get_artifact(artifact_id: str) -> str:
-        """Get details for a single catalog artifact by ID."""
-        return _catalog_get_artifact(config, artifact_id)
+    if _is_enabled("aurarouter.catalog.get"):
+        @mcp.tool(name="aurarouter.catalog.get")
+        def catalog_get_artifact(artifact_id: str) -> str:
+            """Get details for a single catalog artifact by ID."""
+            return _catalog_get_artifact(config, artifact_id)
 
-    @mcp.tool(name="aurarouter.catalog.register")
-    def catalog_register_artifact(
-        artifact_id: str,
-        kind: str,
-        display_name: str,
-        description: str = "",
-        provider: str = "",
-        version: str = "",
-        tags: str = "",
-        capabilities: str = "",
-        handshake_version: int = 0,
-        specialized_model_id: str = "",
-        updated_at: str = "",
-    ) -> str:
-        """Register a new artifact (model, service, or analyzer) in the
-        unified catalog.  When handshake_version=1 is supplied the response
-        includes a catalog_id for the three-phase discovery handshake."""
-        kwargs: dict = {}
-        if description:
-            kwargs["description"] = description
-        if provider:
-            kwargs["provider"] = provider
-        if version:
-            kwargs["version"] = version
-        if specialized_model_id:
-            kwargs["specialized_model_id"] = specialized_model_id
-        if updated_at:
-            kwargs["updated_at"] = updated_at
-        if tags:
-            # tags may arrive as a comma-separated string or a list
-            if isinstance(tags, list):
-                kwargs["tags"] = tags
-            else:
-                kwargs["tags"] = [t.strip() for t in tags.split(",") if t.strip()]
-        # capabilities may arrive as a comma-separated string or a JSON array
-        caps_list: list[str] = []
-        if capabilities:
-            if isinstance(capabilities, list):
-                caps_list = [str(c) for c in capabilities]
-            else:
-                caps_list = [c.strip() for c in capabilities.split(",") if c.strip()]
-            kwargs["capabilities"] = caps_list
+    if _is_enabled("aurarouter.catalog.register"):
+        @mcp.tool(name="aurarouter.catalog.register")
+        def catalog_register_artifact(
+            artifact_id: str,
+            kind: str,
+            display_name: str,
+            description: str = "",
+            provider: str = "",
+            version: str = "",
+            tags: str = "",
+            capabilities: str = "",
+            handshake_version: int = 0,
+            specialized_model_id: str = "",
+            updated_at: str = "",
+        ) -> str:
+            """Register a new artifact (model, service, or analyzer) in the
+            unified catalog.  When handshake_version=1 is supplied the response
+            includes a catalog_id for the three-phase discovery handshake."""
+            kwargs: dict = {}
+            if description:
+                kwargs["description"] = description
+            if provider:
+                kwargs["provider"] = provider
+            if version:
+                kwargs["version"] = version
+            if specialized_model_id:
+                kwargs["specialized_model_id"] = specialized_model_id
+            if updated_at:
+                kwargs["updated_at"] = updated_at
+            if tags:
+                # tags may arrive as a comma-separated string or a list
+                if isinstance(tags, list):
+                    kwargs["tags"] = tags
+                else:
+                    kwargs["tags"] = [t.strip() for t in tags.split(",") if t.strip()]
+            # capabilities may arrive as a comma-separated string or a JSON array
+            caps_list: list[str] = []
+            if capabilities:
+                if isinstance(capabilities, list):
+                    caps_list = [str(c) for c in capabilities]
+                else:
+                    caps_list = [c.strip() for c in capabilities.split(",") if c.strip()]
+                kwargs["capabilities"] = caps_list
 
-        _catalog_register_artifact(
-            config, artifact_id=artifact_id, kind=kind,
-            display_name=display_name, **kwargs,
-        )
+            _catalog_register_artifact(
+                config, artifact_id=artifact_id, kind=kind,
+                display_name=display_name, **kwargs,
+            )
 
-        # T9.1: v1 handshake — return ACK with catalog_id
-        if handshake_version == 1:
-            catalog_id, accepted = registration_store.announce(artifact_id, caps_list)
-            return _json.dumps({
-                "catalog_id": catalog_id,
-                "accepted_capabilities": accepted,
-                "handshake_version": 1,
-            })
+            # T9.1: v1 handshake — return ACK with catalog_id
+            if handshake_version == 1:
+                catalog_id, accepted = registration_store.announce(artifact_id, caps_list)
+                return _json.dumps({
+                    "catalog_id": catalog_id,
+                    "accepted_capabilities": accepted,
+                    "handshake_version": 1,
+                })
 
-        # Legacy: plain success (backward compat with old callers)
-        return _json.dumps({"success": True, "artifact_id": artifact_id, "kind": kind})
+            # Legacy: plain success (backward compat with old callers)
+            return _json.dumps({"success": True, "artifact_id": artifact_id, "kind": kind})
 
-    @mcp.tool(name="aurarouter.catalog.remove")
-    def catalog_remove_artifact(artifact_id: str) -> str:
-        """Remove an artifact from the unified catalog."""
-        return _catalog_remove_artifact(config, artifact_id)
+    if _is_enabled("aurarouter.catalog.remove"):
+        @mcp.tool(name="aurarouter.catalog.remove")
+        def catalog_remove_artifact(artifact_id: str) -> str:
+            """Remove an artifact from the unified catalog."""
+            return _catalog_remove_artifact(config, artifact_id)
 
-    @mcp.tool(name="aurarouter.analyzer.set_active")
-    def set_active_analyzer(analyzer_id: str = "") -> str:
-        """Set or clear the active analyzer for routing."""
-        return _set_active_analyzer(config, analyzer_id=analyzer_id or None)
+    if _is_enabled("aurarouter.analyzer.set_active"):
+        @mcp.tool(name="aurarouter.analyzer.set_active")
+        def set_active_analyzer(analyzer_id: str = "") -> str:
+            """Set or clear the active analyzer for routing."""
+            return _set_active_analyzer(config, analyzer_id=analyzer_id or None)
 
-    @mcp.tool(name="aurarouter.analyzer.get_active")
-    def get_active_analyzer() -> str:
-        """Get the currently active analyzer ID."""
-        return _get_active_analyzer(config)
+    if _is_enabled("aurarouter.analyzer.get_active"):
+        @mcp.tool(name="aurarouter.analyzer.get_active")
+        def get_active_analyzer() -> str:
+            """Get the currently active analyzer ID."""
+            return _get_active_analyzer(config)
 
-    @mcp.tool(name="list_intents")
-    def list_intents_alias() -> str:
-        """Alias for aurarouter.intents.list."""
-        return _list_intents(config)
+    if _is_enabled("list_intents"):
+        @mcp.tool(name="list_intents")
+        def list_intents_alias() -> str:
+            """Alias for aurarouter.intents.list."""
+            return _list_intents(config)
 
-    @mcp.tool(name="aurarouter.intents.list")
-    def list_intents() -> str:
-        """List all available intents (built-in and analyzer-declared) with
-        their target roles and sources. Useful for discovering what intent
-        classifications are available for routing decisions."""
-        return _list_intents(config)
+    if _is_enabled("aurarouter.intents.list"):
+        @mcp.tool(name="aurarouter.intents.list")
+        def list_intents() -> str:
+            """List all available intents (built-in and analyzer-declared) with
+            their target roles and sources. Useful for discovering what intent
+            classifications are available for routing decisions."""
+            return _list_intents(config)
 
-    @mcp.tool(name="aurarouter.sovereignty.status")
-    def sovereignty_status() -> str:
-        """Return sovereignty enforcement status, custom pattern count,
-        and available local models."""
-        return _sovereignty_status(fabric)
+    if _is_enabled("aurarouter.sovereignty.status"):
+        @mcp.tool(name="aurarouter.sovereignty.status")
+        def sovereignty_status() -> str:
+            """Return sovereignty enforcement status, custom pattern count,
+            and available local models."""
+            return _sovereignty_status(fabric)
 
-    @mcp.tool(name="aurarouter.rag.status")
-    def rag_status() -> str:
-        """Return RAG enrichment status and XLM endpoint configuration."""
-        return _rag_status(fabric)
+    if _is_enabled("aurarouter.rag.status"):
+        @mcp.tool(name="aurarouter.rag.status")
+        def rag_status() -> str:
+            """Return RAG enrichment status and XLM endpoint configuration."""
+            return _rag_status(fabric)
 
-    @mcp.tool(name="aurarouter.budget.status")
-    def budget_status() -> str:
-        """Return current daily and monthly spend and limits."""
-        if not fabric._budget_manager:
-            return "Budget manager not configured"
-        
-        status = fabric._budget_manager.check_budget("cloud-generic") # just to get status
-        return json.dumps({
-            "enabled": fabric._budget_manager.is_enabled(),
-            "daily_spend": status.daily_spend,
-            "monthly_spend": status.monthly_spend,
-            "daily_limit": status.daily_limit,
-            "monthly_limit": status.monthly_limit,
-            "daily_remaining": fabric._budget_manager.get_daily_remaining(),
-            "monthly_remaining": fabric._budget_manager.get_monthly_remaining(),
-        }, indent=2)
+    if _is_enabled("aurarouter.budget.status"):
+        @mcp.tool(name="aurarouter.budget.status")
+        def budget_status() -> str:
+            """Return current daily and monthly spend and limits."""
+            if not fabric._budget_manager:
+                return "Budget manager not configured"
+
+            status = fabric._budget_manager.check_budget("cloud-generic")
+            return json.dumps({
+                "enabled": fabric._budget_manager.is_enabled(),
+                "daily_spend": status.daily_spend,
+                "monthly_spend": status.monthly_spend,
+                "daily_limit": status.daily_limit,
+                "monthly_limit": status.monthly_limit,
+                "daily_remaining": fabric._budget_manager.get_daily_remaining(),
+                "monthly_remaining": fabric._budget_manager.get_monthly_remaining(),
+            }, indent=2)
 
     # --- TG7: Speculative decoding tools ---
-    @mcp.tool(name="aurarouter.speculative.execute")
-    def speculative_execute(
-        task: str, context: str = "",
-        permissions: str = "",
-    ) -> str:
-        """Execute a task using speculative decoding with drafter/verifier."""
-        return _speculative_execute(
-            fabric, task=task, context=context, permissions=permissions
-        )
+    if _is_enabled("aurarouter.speculative.execute"):
+        @mcp.tool(name="aurarouter.speculative.execute")
+        def speculative_execute(
+            task: str, context: str = "",
+            permissions: str = "",
+        ) -> str:
+            """Execute a task using speculative decoding with drafter/verifier."""
+            return _speculative_execute(
+                fabric, task=task, context=context, permissions=permissions
+            )
 
-    @mcp.tool(name="aurarouter.speculative.status")
-    def speculative_status_tool() -> str:
-        """Return speculative decoding status and active sessions."""
-        return _speculative_status(fabric)
+    if _is_enabled("aurarouter.speculative.status"):
+        @mcp.tool(name="aurarouter.speculative.status")
+        def speculative_status_tool() -> str:
+            """Return speculative decoding status and active sessions."""
+            return _speculative_status(fabric)
 
     # --- TG10: AuraMonologue reasoning tools ---
-    @mcp.tool(name="aurarouter.monologue.execute")
-    def monologue_execute(
-        task: str,
-        context: str = "",
-        max_iterations: int = 5,
-        convergence_threshold: float = 0.85,
-        mas_relevancy_threshold: float = 0.4,
-        permissions: str = "",
-    ) -> str:
-        """Execute a task using recursive multi-expert reasoning (AuraMonologue)."""
-        return _monologue_execute(
-            fabric, task=task, context=context,
-            max_iterations=max_iterations,
-            convergence_threshold=convergence_threshold,
-            mas_relevancy_threshold=mas_relevancy_threshold,
-            permissions=permissions,
-        )
+    if _is_enabled("aurarouter.monologue.execute"):
+        @mcp.tool(name="aurarouter.monologue.execute")
+        def monologue_execute(
+            task: str,
+            context: str = "",
+            max_iterations: int = 5,
+            convergence_threshold: float = 0.85,
+            mas_relevancy_threshold: float = 0.4,
+            permissions: str = "",
+        ) -> str:
+            """Execute a task using recursive multi-expert reasoning (AuraMonologue)."""
+            return _monologue_execute(
+                fabric, task=task, context=context,
+                max_iterations=max_iterations,
+                convergence_threshold=convergence_threshold,
+                mas_relevancy_threshold=mas_relevancy_threshold,
+                permissions=permissions,
+            )
 
-    @mcp.tool(name="aurarouter.monologue.status")
-    def monologue_status_tool() -> str:
-        """Return AuraMonologue status and active sessions."""
-        return _monologue_status(fabric)
+    if _is_enabled("aurarouter.monologue.status"):
+        @mcp.tool(name="aurarouter.monologue.status")
+        def monologue_status_tool() -> str:
+            """Return AuraMonologue status and active sessions."""
+            return _monologue_status(fabric)
 
-    @mcp.tool(name="aurarouter.monologue.trace")
-    def monologue_trace(session_id: str) -> str:
-        """Retrieve the full reasoning trace for a monologue session."""
-        return _monologue_trace(fabric, session_id=session_id)
+    if _is_enabled("aurarouter.monologue.trace"):
+        @mcp.tool(name="aurarouter.monologue.trace")
+        def monologue_trace(session_id: str) -> str:
+            """Retrieve the full reasoning trace for a monologue session."""
+            return _monologue_trace(fabric, session_id=session_id)
 
     # --- T9.1: Service discovery handshake tools ---
 
-    @mcp.tool(name="aurarouter.registration.ready")
-    def registration_ready(catalog_id: str) -> str:
-        """Confirm service is operational after ANNOUNCE ACK (discovery handshake phase 3).
+    if _is_enabled("aurarouter.registration.ready"):
+        @mcp.tool(name="aurarouter.registration.ready")
+        def registration_ready(catalog_id: str) -> str:
+            """Confirm service is operational after ANNOUNCE ACK (discovery handshake phase 3).
 
-        Args:
-            catalog_id: The catalog_id received in the ANNOUNCE ACK response.
+            Args:
+                catalog_id: The catalog_id received in the ANNOUNCE ACK response.
 
-        Returns:
-            JSON: {"ok": true, "catalog_id": "..."} or {"error": "..."}.
-        """
-        return _registration_ready(registration_store, catalog_id)
+            Returns:
+                JSON: {"ok": true, "catalog_id": "..."} or {"error": "..."}.
+            """
+            return _registration_ready(registration_store, catalog_id)
 
-    @mcp.tool(name="aurarouter.discovery.status")
-    def discovery_status() -> str:
-        """Return registration status for all services in the discovery registry.
+    if _is_enabled("aurarouter.discovery.status"):
+        @mcp.tool(name="aurarouter.discovery.status")
+        def discovery_status() -> str:
+            """Return registration status for all services in the discovery registry.
 
-        Returns:
-            JSON: {"services": [{"name": "auraxlm", "status": "operational|pending|unregistered",
-                   "catalog_id": "..."}, ...]}
-        """
-        return _discovery_status(registration_store)
+            Returns:
+                JSON: {"services": [{"name": "auraxlm", "status": "operational|pending|unregistered",
+                       "catalog_id": "..."}, ...]}
+            """
+            return _discovery_status(registration_store)
 
     # --- T9.1: Custom HTTP routes (direct HTTP, not MCP JSON-RPC) ---
 
@@ -897,33 +1071,43 @@ def create_mcp_server(config: ConfigLoader) -> FastMCP:
         if emit_ietf:
             if provider and model_id:
                 u = fabric.rate_limit_tracker.get_utilization(model_id, provider)
-                rem_pct = max(0, int((1.0 - min(1.0, u.rpm_utilization)) * 100))
+                clamped_rpm_u = _clamp_unit_float(getattr(u, "rpm_utilization", 0.0))
+                rem_pct = max(0, min(100, int((1.0 - clamped_rpm_u) * 100)))
+                reset_s = _guard_reset_seconds(getattr(u, "seconds_until_reset", 60.0))
                 headers.update(
                     format_ietf_ratelimit_headers(
                         rpm_limit=100,
                         rpm_remaining=rem_pct,
-                        rpm_reset_s=max(1.0, u.seconds_until_reset or 60.0),
+                        rpm_reset_s=reset_s,
                     )
                 )
             else:
                 all_u = fabric.rate_limit_tracker.get_all_utilizations()
                 max_u = max(
-                    (float(v.get("composite_utilization", 0.0)) for v in all_u.values()),
+                    (_clamp_unit_float(v.get("composite_utilization", 0.0)) for v in all_u.values()),
                     default=0.0,
                 )
                 max_rst = max(
-                    (float(v.get("seconds_until_reset", 0.0)) for v in all_u.values()),
+                    (_guard_reset_seconds(v.get("seconds_until_reset", 0.0)) for v in all_u.values()),
                     default=60.0,
                 )
-                rem_pct = max(0, int((1.0 - min(1.0, max_u)) * 100))
+                rem_pct = max(0, min(100, int((1.0 - _clamp_unit_float(max_u)) * 100)))
                 headers.update(
                     format_ietf_ratelimit_headers(
                         rpm_limit=100,
                         rpm_remaining=rem_pct,
-                        rpm_reset_s=max(1.0, max_rst or 60.0),
+                        rpm_reset_s=_guard_reset_seconds(max_rst),
                     )
                 )
 
         return JSONResponse(payload, headers=headers)
+
+    if (
+        hasattr(config, "is_mcp_compact_descriptions_enabled")
+        and config.is_mcp_compact_descriptions_enabled()
+    ):
+        for tool in mcp._tool_manager.list_tools():
+            if getattr(tool, "description", None):
+                tool.description = _compact_tool_description(tool.description)
 
     return mcp

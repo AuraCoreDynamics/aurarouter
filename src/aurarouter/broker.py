@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from aurarouter.config import ConfigLoader
@@ -17,6 +19,43 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 BROADCAST_TIMEOUT_S = 10.0
+DEFAULT_BID_DIGEST_MAX_CHARS = 1200
+
+_DATA_URI_IMAGE_RE = re.compile(
+    r"data:image/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=\s]+",
+    re.IGNORECASE,
+)
+
+
+def _compact_prompt_for_bid(
+    prompt: str,
+    options: dict[str, Any] | None = None,
+    max_chars: int = DEFAULT_BID_DIGEST_MAX_CHARS,
+) -> tuple[str, dict[str, Any] | None]:
+    """Strip inline base64 images and bound prompt length to ``max_chars`` for analyzer bidding."""
+    safe_max = max(128, int(max_chars))
+    cleaned = _DATA_URI_IMAGE_RE.sub("[image omitted for bid]", prompt or "")
+    if len(cleaned) > safe_max:
+        marker = "\n...[truncated for bid]...\n"
+        avail = max(32, safe_max - len(marker))
+        head_len = max(16, int(avail * 0.55))
+        tail_len = max(16, avail - head_len)
+        cleaned = f"{cleaned[:head_len]}{marker}{cleaned[-tail_len:]}"
+        if len(cleaned) > safe_max:
+            cleaned = cleaned[:safe_max]
+
+    if options is None:
+        return cleaned, None
+
+    sanitized_opts: dict[str, Any] = {}
+    for key, val in options.items():
+        if key == "images" and val:
+            img_count = len(val) if isinstance(val, (list, tuple)) else 1
+            sanitized_opts["has_images"] = True
+            sanitized_opts["image_count"] = img_count
+            continue
+        sanitized_opts[key] = val
+    return cleaned, sanitized_opts
 
 
 # ---------------------------------------------------------------------------
@@ -34,10 +73,16 @@ class AnalyzerBid:
     role: str = "coding"
 
     def __post_init__(self) -> None:
-        if not (0.0 <= self.confidence <= 1.0):
+        if isinstance(self.confidence, bool) or not isinstance(self.confidence, (int, float)):
+            raise ValueError(
+                f"confidence must be between 0.0 and 1.0, got {self.confidence!r}"
+            )
+        conf = float(self.confidence)
+        if not math.isfinite(conf) or not (0.0 <= conf <= 1.0):
             raise ValueError(
                 f"confidence must be between 0.0 and 1.0, got {self.confidence}"
             )
+        self.confidence = conf
 
     def overlaps_with(self, other: AnalyzerBid) -> bool:
         """True if both bids claim any of the same files."""
@@ -64,7 +109,12 @@ class BrokerResult:
 def _parse_bid(analyzer_id: str, response: dict) -> AnalyzerBid | None:
     """Try to parse a response dict into an AnalyzerBid."""
     try:
-        confidence = float(response.get("confidence", 0.0))
+        raw_conf = response.get("confidence", 0.0)
+        if isinstance(raw_conf, bool):
+            raise ValueError("boolean confidence is invalid")
+        confidence = float(raw_conf)
+        if not math.isfinite(confidence):
+            raise ValueError(f"non-finite confidence: {raw_conf!r}")
         return AnalyzerBid(
             analyzer_id=analyzer_id,
             confidence=confidence,
@@ -133,8 +183,10 @@ async def broadcast_to_analyzers(
     options: dict | None = None,
     timeout: float = BROADCAST_TIMEOUT_S,
     intent: str | None = None,
+    *,
+    trace_out: list[str] | None = None,
 ) -> list[AnalyzerBid]:
-    """Broadcast prompt to all registered analyzers and collect bids.
+    """Broadcast compact bid digest to all registered analyzers and collect bids.
 
     Discovers analyzers via ``config.catalog_query(kind="analyzer")``,
     skips ``aurarouter-default`` and analyzers without ``mcp_endpoint``,
@@ -142,6 +194,19 @@ async def broadcast_to_analyzers(
     """
     analyzers = config.catalog_query(kind="analyzer")
     trace: list[str] = []
+
+    max_digest_chars = DEFAULT_BID_DIGEST_MAX_CHARS
+    if hasattr(config, "get_system_guardrails_config"):
+        try:
+            g_cfg = config.get_system_guardrails_config()
+            if isinstance(g_cfg, dict):
+                max_digest_chars = max(128, int(g_cfg.get("broker_digest_max_chars", DEFAULT_BID_DIGEST_MAX_CHARS)))
+        except Exception:
+            max_digest_chars = DEFAULT_BID_DIGEST_MAX_CHARS
+
+    compact_prompt, compact_opts = _compact_prompt_for_bid(
+        prompt, options, max_chars=max_digest_chars
+    )
 
     # Filter to remote analyzers (exclude broker itself)
     targets: list[dict] = []
@@ -157,6 +222,9 @@ async def broadcast_to_analyzers(
     logger.info("Broker: broadcasting to %d analyzers", len(targets))
 
     if not targets:
+        if trace_out is not None:
+            trace_out.extend(trace)
+        setattr(broadcast_to_analyzers, "_last_trace", list(trace))
         return []
 
     async def _collect(analyzer: dict) -> AnalyzerBid | None:
@@ -164,8 +232,26 @@ async def broadcast_to_analyzers(
         endpoint = analyzer["mcp_endpoint"]
         tool_name = analyzer.get("mcp_tool_name", "")
         try:
+            call_coro = (
+                _call_single_analyzer(
+                    endpoint,
+                    tool_name,
+                    compact_prompt,
+                    compact_opts,
+                    timeout,
+                    intent=intent,
+                )
+                if intent is not None
+                else _call_single_analyzer(
+                    endpoint,
+                    tool_name,
+                    compact_prompt,
+                    compact_opts,
+                    timeout,
+                )
+            )
             result = await asyncio.wait_for(
-                _call_single_analyzer(endpoint, tool_name, prompt, options, timeout, intent=intent),
+                call_coro,
                 timeout=timeout,
             )
             if result is None:
@@ -200,10 +286,9 @@ async def broadcast_to_analyzers(
         elif isinstance(r, Exception):
             trace.append(f"Broker: gather exception: {r}")
 
-    # Attach trace to the bids list as an attribute for the caller to read
-    # (the caller should use merge_bids which builds its own trace)
-    # Store on module-level for broadcast_to_analyzers callers
-    broadcast_to_analyzers._last_trace = trace  # type: ignore[attr-defined]
+    if trace_out is not None:
+        trace_out.extend(trace)
+    setattr(broadcast_to_analyzers, "_last_trace", list(trace))
 
     return bids
 
@@ -217,37 +302,19 @@ def merge_bids(
     routing_hints: list[str] | None = None,
     intent: str | None = None,
     analyzer_role_bindings: dict[str, dict[str, str]] | None = None,
+    *,
+    broadcast_trace: list[str] | None = None,
 ) -> BrokerResult:
-    """Merge non-conflicting bids into a scatter-gather plan.
-
-    HINT-TO-BID VALIDATION: Before merging, verify that at least one bid
-    corresponds to the routing hints. If no bid matches, flag ROUTING_MISMATCH.
-
-    INTENT-AWARE SCORING: When *intent* is provided, bids from analyzers
-    whose ``role_bindings`` (passed via *analyzer_role_bindings*) explicitly
-    support the intent receive a confidence bonus of 0.1 (clamped to 1.0).
-
-    Parameters
-    ----------
-    bids:
-        List of analyzer bids to merge.
-    routing_hints:
-        Optional language/domain hints for hint-to-bid validation.
-    intent:
-        Optional classified intent (e.g., ``"generate_code"``).  When present,
-        bids from analyzers that support this intent are preferred.
-    analyzer_role_bindings:
-        Optional mapping of ``analyzer_id -> role_bindings`` for intent matching.
-        Used to determine which analyzers explicitly support the given intent.
-
-    If any two bids claim the same files with confidence > 0.5, flag as collisions.
-    Otherwise, merge into sequential plan ordered by confidence (descending).
-    """
+    """Merge non-conflicting bids into a scatter-gather plan."""
     trace: list[str] = []
 
-    # Pull in broadcast trace if available
-    broadcast_trace = getattr(broadcast_to_analyzers, "_last_trace", [])
-    trace.extend(broadcast_trace)
+    # Prefer caller-scoped broadcast_trace over shared function attribute
+    source_trace = (
+        list(broadcast_trace)
+        if broadcast_trace is not None
+        else list(getattr(broadcast_to_analyzers, "_last_trace", []))
+    )
+    trace.extend(source_trace)
 
     trace.append(f"Broker: {len(bids)} bids received")
 
@@ -259,8 +326,8 @@ def merge_bids(
         for bid in bids:
             bindings = analyzer_role_bindings.get(bid.analyzer_id, {})
             if intent in bindings:
-                old_conf = bid.confidence
-                bid.confidence = min(bid.confidence + 0.1, 1.0)
+                old_conf = float(bid.confidence) if math.isfinite(float(bid.confidence)) else 0.0
+                bid.confidence = min(1.0, max(0.0, old_conf + 0.1))
                 trace.append(
                     f"Broker: intent bonus for {bid.analyzer_id} "
                     f"({old_conf:.2f} -> {bid.confidence:.2f})"

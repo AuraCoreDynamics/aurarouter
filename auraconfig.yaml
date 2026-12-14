@@ -95,6 +95,32 @@ roles:
 # --- EXECUTION SETTINGS ---
 execution:
   max_review_iterations: 3   # Max review-correct cycles per task (0 = disable review)
+  max_plan_steps: 5          # Cap multi-step plans before fan-out
+  context_budget:
+    enabled: true
+    safety_margin_ratio: 0.15
+    reserved_output_tokens: 1024
+    enable_ast_skeletonization: true
+    enable_brace_skeletonization: true
+    enable_prefix_ordering: true
+    enable_schema_compaction: true
+    max_augmentation_tokens: 1024
+  scorer:
+    enabled: true
+    min_accept_score: 0.70
+    validate_json_schema: true
+    validate_code_syntax: true
+    max_local_micro_repairs: 1
+
+# --- LOCAL-FIRST ANALYZER PIPELINE ---
+analyzer_pipeline:
+  enabled: true
+  confidence_threshold: 0.85
+
+# --- MCP SERVER SURFACE PROFILE ---
+mcp:
+  profile: full              # routing_only | standard | full
+  compact_descriptions: false
 
 # --- UNIFIED ARTIFACT CATALOG ---
 # Models, services, and analyzers in one registry.

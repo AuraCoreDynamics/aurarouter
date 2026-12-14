@@ -26,13 +26,16 @@ logger = logging.getLogger(__name__)
 
 # Guard SDK imports — standalone mode must not crash
 _HAS_SDK = False
+AsyncGridContext: Any = None
+IpcOptions: Any = None
 try:
-    from auragrid import AsyncGridContext, IpcOptions
+    from auragrid import AsyncGridContext as _SdkAsyncGridContext, IpcOptions as _SdkIpcOptions
+
+    AsyncGridContext = _SdkAsyncGridContext
+    IpcOptions = _SdkIpcOptions
     _HAS_SDK = True
 except ImportError:
     logger.info("AuraGrid SDK not available — grid features disabled")
-    AsyncGridContext = None  # type: ignore[assignment,misc]
-    IpcOptions = None  # type: ignore[assignment,misc]
 
 
 class AuraRouterMasHost:
@@ -168,9 +171,11 @@ class AuraRouterMasHost:
                     self._current_health_check_interval = int(health_cfg.get("interval", 30))
                 else:
                     self._consecutive_failures += 1
+                    base_interval = max(1, int(health_cfg.get("interval", 30)))
+                    exponent = min(10, max(0, int(self._consecutive_failures)))
                     self._current_health_check_interval = min(
-                        int(health_cfg.get("interval", 30)) * (2 ** self._consecutive_failures),
-                        self._max_health_backoff,
+                        max(1, int(self._max_health_backoff)),
+                        base_interval * (2 ** exponent),
                     )
                     logger.warning(
                         "Health check failed (%d consecutive). Next check in %ds.",
@@ -189,19 +194,37 @@ class AuraRouterMasHost:
     async def _setup_grid_context(
         self, event_bridge: EventBridge, auction_cfg: dict
     ) -> None:
-        """Create AsyncGridContext and wire the event client into EventBridge."""
+        """Create AsyncGridContext, register all 5 MAS services, and wire EventBridge."""
         try:
-            from .services import RouterService, ReasoningService, CodingService
+            from .services import (
+                AuraCatalogService,
+                CodingService,
+                ReasoningService,
+                RouterService,
+                UnifiedRouterService,
+            )
 
-            # Build service instances from fabric
-            router_service = None
-            service_instances = []
+            # Build all 5 MAS service instances from fabric and config
+            storage_aware_services: list[Any] = []
+            service_instances: list[Any] = []
             if self.lifecycle and self.lifecycle.fabric:
                 router_service = RouterService(self.lifecycle.fabric)
+                reasoning_service = ReasoningService(self.lifecycle.fabric)
+                coding_service = CodingService(self.lifecycle.fabric)
+                unified_service = UnifiedRouterService(self.lifecycle.fabric)
+                catalog_service = AuraCatalogService(config=self.lifecycle.config_loader)
+                storage_aware_services = [
+                    router_service,
+                    reasoning_service,
+                    coding_service,
+                    unified_service,
+                ]
                 service_instances = [
                     router_service,
-                    ReasoningService(self.lifecycle.fabric),
-                    CodingService(self.lifecycle.fabric),
+                    reasoning_service,
+                    coding_service,
+                    unified_service,
+                    catalog_service,
                 ]
 
             options = IpcOptions()
@@ -211,8 +234,8 @@ class AuraRouterMasHost:
             )
             await self._grid_context.__aenter__()
 
-            if router_service is not None:
-                router_service.set_storage_client(self._grid_context.storage)
+            for svc in storage_aware_services:
+                svc.set_storage_client(self._grid_context.storage)
 
             # Wire SDK event client into EventBridge
             event_bridge.event_client = self._grid_context.events

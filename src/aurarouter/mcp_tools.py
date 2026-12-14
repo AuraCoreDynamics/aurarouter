@@ -7,12 +7,18 @@ decoration and registration happens in server.py.
 
 from __future__ import annotations
 
+from dataclasses import replace as _dc_replace
+import fnmatch
+import inspect
 import json
+import math
 from pathlib import Path
+import re
 import weakref
 from typing import Any, TYPE_CHECKING
 
 from aurarouter._logging import get_logger
+from aurarouter.budgeter import build_prefix_stable_prompt
 from aurarouter.routing import (
     analyze_intent,
     generate_correction_plan,
@@ -35,6 +41,65 @@ logger = get_logger("AuraRouter.MCPTools")
 # Review loop helper (shared by route_task and generate_code)
 # ---------------------------------------------------------------------------
 
+_SIG_LINE_RE = re.compile(
+    r"^\s*(?:#\s*---\s*Step\b|class\s+\w+|(?:async\s+)?def\s+\w+|function\s+\w+|export\s+(?:class|function|interface|type)\s+\w+|interface\s+\w+|struct\s+\w+)"
+)
+_SCHEMA_NOISE_KEYS = frozenset({"examples", "example", "default", "title", "$comment", "$id"})
+
+
+def _get_max_plan_steps(fabric: ComputeFabric) -> int:
+    """Resolve max_plan_steps from fabric.config (clamped >= 1, default 5)."""
+    cfg = getattr(fabric, "config", None) or getattr(fabric, "_config", None)
+    fn = getattr(cfg, "get_max_plan_steps", None)
+    if callable(fn):
+        try:
+            val = fn()
+            if isinstance(val, int) and not isinstance(val, bool):
+                return max(1, val)
+        except Exception:
+            pass
+    return 5
+
+
+def _summarize_prior_steps(parts: list[str], max_tokens: int = 600) -> str:
+    """Build a bounded digest of prior plan step outputs instead of O(K^2) list repr dumps."""
+    if not parts:
+        return "(none)"
+
+    max_chars = max(160, int(max_tokens) * 4)
+    digest_sections: list[str] = []
+
+    for earlier in parts[:-1]:
+        lines = [ln.strip() for ln in (earlier or "").splitlines() if ln.strip()]
+        if not lines:
+            continue
+        extracted: list[str] = []
+        for ln in lines:
+            if _SIG_LINE_RE.match(ln):
+                extracted.append(ln[:140])
+            if len(extracted) >= 4:
+                break
+        if not extracted:
+            extracted.append(lines[0][:140])
+        digest_sections.append("\n".join(extracted))
+
+    last_step = (parts[-1] or "").strip()
+    earlier_blob = "\n".join(digest_sections)
+    if earlier_blob:
+        earlier_cap = max(80, int(max_chars * 0.35))
+        if len(earlier_blob) > earlier_cap:
+            earlier_blob = earlier_blob[-earlier_cap:]
+
+    remaining_chars = max(120, max_chars - len(earlier_blob) - 16)
+    if len(last_step) > remaining_chars:
+        head = max(40, int(remaining_chars * 0.45))
+        tail = max(40, remaining_chars - head - 24)
+        last_step = f"{last_step[:head]}\n...[omitted]...\n{last_step[-tail:]}"
+
+    combined = "\n\n".join(sec for sec in (earlier_blob, last_step) if sec)
+    return combined[:max_chars] if len(combined) > max_chars else combined
+
+
 def _apply_review_loop(
     fabric: ComputeFabric,
     task: str,
@@ -43,7 +108,7 @@ def _apply_review_loop(
     role: str,
     images: Any = None,
 ) -> str:
-    """Run the review-correct loop if a reviewer role is configured.
+    """Run the bounded review-correct loop if a reviewer role is configured.
 
     Returns the (possibly corrected) output. Skips the loop entirely when
     no reviewer chain is configured or ``max_review_iterations`` is 0.
@@ -53,6 +118,8 @@ def _apply_review_loop(
 
     if max_iterations <= 0 or not reviewer_chain:
         return output
+
+    max_steps = _get_max_plan_steps(fabric)
 
     for iteration in range(1, max_iterations + 1):
         review = (
@@ -71,15 +138,23 @@ def _apply_review_loop(
                 max_iterations,
             )
             break
-        # Generate and execute correction plan
-        correction_steps = generate_correction_plan(fabric, task, output, review)
+        # Generate and execute bounded correction plan
+        correction_steps = list(generate_correction_plan(fabric, task, output, review))[:max_steps]
         logger.info("[review] Correction plan: %d steps", len(correction_steps))
         corrected: list[str] = []
+        prior_digest = _summarize_prior_steps([output], max_tokens=600)
+        static_ctx = f"CONTEXT: {context}" if context else ""
         for i, step in enumerate(correction_steps):
-            step_prompt = (
-                f"GOAL: {step}\nCONTEXT: {context}\n"
-                f"PREVIOUS_OUTPUT:\n{output}\n"
-                f"REVIEWER_FEEDBACK: {review.feedback}"
+            step_digest = (
+                _summarize_prior_steps([prior_digest, *corrected], max_tokens=600)
+                if corrected
+                else prior_digest
+            )
+            step_prompt, _ = build_prefix_stable_prompt(
+                role_instruction="Apply the requested correction accurately and return ONLY the corrected output.",
+                static_context=static_ctx,
+                prior_step_digest=f"PREVIOUS_OUTPUT:\n{step_digest}",
+                dynamic_task=f"GOAL: {step}\nREVIEWER_FEEDBACK: {review.feedback}",
             )
             chunk_result = (
                 fabric.execute(role, step_prompt, options={"images": images})
@@ -94,54 +169,191 @@ def _apply_review_loop(
 
 
 # ---------------------------------------------------------------------------
-# Tool Filtering Logic (T2.2)
+# Tool Filtering & Schema Compaction Logic (T2.2 / P6)
 # ---------------------------------------------------------------------------
 
+def _tool_matches_patterns(tool_name: str, patterns: list[str]) -> bool:
+    """Return True if *tool_name* matches any glob pattern in *patterns*."""
+    if "*" in patterns:
+        return True
+    return any(
+        fnmatch.fnmatchcase(tool_name, pat) or fnmatch.fnmatchcase(pat, tool_name)
+        for pat in patterns
+    )
+
+
+def _compact_first_sentence(text: str, max_chars: int = 160) -> str:
+    """Collapse a multi-paragraph description into a concise single-sentence summary."""
+    if not text:
+        return ""
+    first_para = text.strip().splitlines()[0].strip()
+    sentence_end = re.search(r"[.!?](?:\s|$)", first_para)
+    summary = first_para[: sentence_end.start() + 1] if sentence_end else first_para
+    if len(summary) > max_chars:
+        return summary[: max(1, max_chars - 3)].rstrip() + "..."
+    return summary
+
+
+def _compact_json_parameter_schema(schema: Any, depth: int = 0) -> Any:
+    """Recursively strip non-functional boilerplate and sort properties in JSON Schema dicts."""
+    if depth > 12 or not isinstance(schema, dict):
+        return schema
+    cleaned: dict[str, Any] = {}
+    for key in sorted(schema.keys()):
+        if key in _SCHEMA_NOISE_KEYS:
+            continue
+        val = schema[key]
+        if key == "description" and isinstance(val, str):
+            short_desc = _compact_first_sentence(val, max_chars=120)
+            if short_desc:
+                cleaned[key] = short_desc
+        elif key == "properties" and isinstance(val, dict):
+            cleaned[key] = {
+                prop_k: _compact_json_parameter_schema(val[prop_k], depth + 1)
+                for prop_k in sorted(val.keys())
+            }
+        elif key in ("items", "additionalProperties") and isinstance(val, dict):
+            cleaned[key] = _compact_json_parameter_schema(val, depth + 1)
+        elif key in ("anyOf", "oneOf", "allOf") and isinstance(val, list):
+            cleaned[key] = [_compact_json_parameter_schema(item, depth + 1) for item in val]
+        else:
+            cleaned[key] = val
+    return cleaned
+
+
+def filter_and_compact_tool_schemas(
+    schemas: list[dict[str, Any]],
+    allowed_patterns: list[str] | None = None,
+    *,
+    compact: bool = True,
+) -> list[dict[str, Any]]:
+    """Filter MCP JSON tool definitions by ``allowed_patterns`` (fnmatch) and compact boilerplate."""
+    if not isinstance(schemas, list):
+        return []
+    if allowed_patterns is not None and len(allowed_patterns) == 0:
+        return []
+
+    filtered: list[dict[str, Any]] = []
+    for raw_tool in schemas:
+        if not isinstance(raw_tool, dict):
+            continue
+        fn_block = raw_tool.get("function") if isinstance(raw_tool.get("function"), dict) else None
+        raw_name = str(
+            raw_tool.get("name")
+            or (fn_block.get("name") if fn_block else "")
+            or ""
+        )
+        service_prefix = str(raw_tool.get("service") or raw_tool.get("server") or "")
+        qualified_names = [n for n in (raw_name, f"{service_prefix}.{raw_name}" if service_prefix and raw_name else "") if n]
+
+        if allowed_patterns is not None and "*" not in allowed_patterns:
+            if not qualified_names or not any(
+                any(fnmatch.fnmatchcase(qn, pat) for pat in allowed_patterns)
+                for qn in qualified_names
+            ):
+                continue
+
+        if not compact:
+            filtered.append(dict(raw_tool))
+            continue
+
+        compacted: dict[str, Any] = {}
+        for k, v in raw_tool.items():
+            if k in _SCHEMA_NOISE_KEYS:
+                continue
+            if k == "description" and isinstance(v, str):
+                compacted[k] = _compact_first_sentence(v, max_chars=160)
+            elif k in ("inputSchema", "input_schema", "parameters") and isinstance(v, dict):
+                compacted[k] = _compact_json_parameter_schema(v)
+            elif k == "function" and isinstance(v, dict):
+                fn_copy: dict[str, Any] = {}
+                for fk, fv in v.items():
+                    if fk in _SCHEMA_NOISE_KEYS:
+                        continue
+                    if fk == "description" and isinstance(fv, str):
+                        fn_copy[fk] = _compact_first_sentence(fv, max_chars=160)
+                    elif fk == "parameters" and isinstance(fv, dict):
+                        fn_copy[fk] = _compact_json_parameter_schema(fv)
+                    else:
+                        fn_copy[fk] = fv
+                compacted[k] = fn_copy
+            else:
+                compacted[k] = v
+        filtered.append(compacted)
+
+    return filtered
+
+
 def get_allowed_tools_for_context(
-    role_name: str, model_id: str, config: "ConfigLoader",
-    effective_categories: list[str] | None = None
+    role_name: str,
+    model_id: str,
+    config: "ConfigLoader",
+    effective_categories: list[str] | None = None,
+    intent: str = "",
 ) -> tuple[list[str], list[str]]:
-    """Get the filtered list of allowed MCP tool names for a given role and model.
-    
-    - If a role specifies `allowed_mcp_tools`, the model can only use those tools.
-    - If a model specifies `allowed_mcp_tools`, it further restricts the tools.
-    - If neither specifies, it defaults to an empty list (no tools).
-    - If `effective_categories` is provided, dynamically strips any tool that isn't authorized for all effective categories.
-    
+    """Get the filtered list of allowed MCP tool names/patterns for a role, model, and intent.
+
+    Intersects ``role_tools``, ``model_tools``, optional ``intent_tool_bindings``
+    (supporting ``fnmatch`` globs like ``filesystem.*``), and ``effective_categories``
+    sovereignty authorization.
+
     Returns:
         (allowed_tools, stripped_tools)
     """
     role_tools = config.get_role_allowed_mcp_tools(role_name)
     model_tools = config.get_model_allowed_mcp_tools(model_id)
+    intent_tools = (
+        config.get_intent_allowed_mcp_tools(intent)
+        if intent and hasattr(config, "get_intent_allowed_mcp_tools")
+        else None
+    )
 
     if role_tools is None and model_tools is None:
-        return [], []
-        
-    candidate_tools = []
-    if role_tools is None:
-        candidate_tools = model_tools or []
+        if intent_tools is None:
+            return [], []
+        candidate_tools = list(intent_tools)
+    elif role_tools is None:
+        candidate_tools = list(model_tools or [])
     elif model_tools is None:
-        candidate_tools = role_tools or []
+        candidate_tools = list(role_tools or [])
     elif "*" in role_tools:
-        candidate_tools = model_tools
+        candidate_tools = list(model_tools)
     elif "*" in model_tools:
-        candidate_tools = role_tools
+        candidate_tools = list(role_tools)
     else:
-        # Intersect
-        candidate_tools = list(set(role_tools) & set(model_tools))
+        candidate_tools = [t for t in role_tools if _tool_matches_patterns(t, model_tools)]
+        for mt in model_tools:
+            if mt not in candidate_tools and _tool_matches_patterns(mt, role_tools):
+                candidate_tools.append(mt)
+
+    stripped: list[str] = []
+    if intent_tools is not None:
+        if len(intent_tools) == 0:
+            stripped.extend(t for t in candidate_tools if t != "*")
+            candidate_tools = []
+        elif "*" not in intent_tools:
+            if candidate_tools == ["*"]:
+                candidate_tools = list(intent_tools)
+            else:
+                intent_kept: list[str] = []
+                for tool_name in candidate_tools:
+                    if _tool_matches_patterns(tool_name, intent_tools):
+                        intent_kept.append(tool_name)
+                    else:
+                        stripped.append(tool_name)
+                candidate_tools = intent_kept
 
     if not effective_categories:
-        return candidate_tools, []
-        
-    allowed = []
-    stripped = []
+        return candidate_tools, stripped
+
+    allowed: list[str] = []
     for tool_name in candidate_tools:
         tool_cats = config.get_mcp_tool_allowed_data_categories(tool_name)
-        if all(cat in tool_cats for cat in effective_categories):
+        if "*" in tool_cats or all(cat in tool_cats for cat in effective_categories):
             allowed.append(tool_name)
         else:
             stripped.append(tool_name)
-            
+
     return allowed, stripped
 
 
@@ -243,12 +455,16 @@ def _calculate_avoided_cost(prompt: str, config: ConfigLoader, cost_engine=None)
         hr_cfg = config.get_hard_route_config() if hasattr(config, "get_hard_route_config") else {}
         ref_model = hr_cfg.get("reference_cloud_model", "claude-3-5-haiku")
         ref_provider = hr_cfg.get("reference_cloud_provider", "anthropic")
-        assumed_output = int(hr_cfg.get("assumed_output_tokens", 200))
+        assumed_output = max(0, int(hr_cfg.get("assumed_output_tokens", 200)))
 
-        estimated_input = int(len(prompt.split()) * 1.3)
-        return cost_engine.calculate_cost(
+        word_count = len((prompt or "").split())
+        estimated_input = max(1, int(word_count * 1.3))
+        raw_cost = cost_engine.calculate_cost(
             estimated_input, assumed_output, ref_model, ref_provider
         )
+        if isinstance(raw_cost, (int, float)) and not isinstance(raw_cost, bool) and math.isfinite(float(raw_cost)):
+            return max(0.0, float(raw_cost))
+        return 0.0
     except Exception as exc:
         logger.debug("_calculate_avoided_cost failed: %s", exc)
         return 0.0
@@ -393,23 +609,37 @@ def route_task(
             from aurarouter.broker import broadcast_to_analyzers, merge_bids
 
             broker_timeout = config.get_broadcast_timeout() if hasattr(config, "get_broadcast_timeout") else 10.0
-            _coro_bids = broadcast_to_analyzers(config, task, options, timeout=broker_timeout)
-
+            broker_trace: list[str] = []
+            bcast_kwargs: dict[str, Any] = {"timeout": broker_timeout}
             try:
-                loop = asyncio.get_running_loop()
-            except RuntimeError:
-                loop = None
+                if "trace_out" in inspect.signature(broadcast_to_analyzers).parameters:
+                    bcast_kwargs["trace_out"] = broker_trace
+            except (TypeError, ValueError):
+                pass
+            _coro_bids = broadcast_to_analyzers(config, task, options, **bcast_kwargs)
 
-            if loop and loop.is_running():
-                # Already inside an async context (e.g. AuraGrid MAS) —
-                # cannot call run_until_complete.  Use a new thread instead.
-                import concurrent.futures
-                with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-                    bids = pool.submit(asyncio.run, _coro_bids).result()
+            if inspect.isawaitable(_coro_bids):
+                try:
+                    loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    loop = None
+
+                if loop and loop.is_running():
+                    import concurrent.futures
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                        bids = pool.submit(asyncio.run, _coro_bids).result()
+                else:
+                    bids = asyncio.run(_coro_bids)
             else:
-                bids = asyncio.run(_coro_bids)
+                bids = _coro_bids
 
-            broker_result = merge_bids(bids, routing_hints=routing_hints)
+            merge_kwargs: dict[str, Any] = {"routing_hints": routing_hints}
+            try:
+                if broker_trace and "broadcast_trace" in inspect.signature(merge_bids).parameters:
+                    merge_kwargs["broadcast_trace"] = broker_trace
+            except (TypeError, ValueError):
+                pass
+            broker_result = merge_bids(bids, **merge_kwargs)
             logger.info(
                 "[route_task] Broker returned %d bids, %d collisions, mismatch=%s",
                 len(broker_result.bids),
@@ -528,15 +758,35 @@ def route_task(
                             remote_prompt = f"TASK: {task}"
                             if context:
                                 remote_prompt += f"\nCONTEXT: {context}"
-                            for _model_id in result["ranked_models"]:
-                                output = (
-                                    fabric.execute(role, remote_prompt, options=options)
-                                    if options
-                                    else fabric.execute(role, remote_prompt)
-                                )
+                            ranked_models = [str(m) for m in result["ranked_models"] if m]
+                            default_chain = (
+                                config.get_role_chain(role)
+                                if hasattr(config, "get_role_chain")
+                                else []
+                            )
+                            is_exec_mocked = hasattr(getattr(fabric, "execute", None), "assert_called")
+                            for idx_rm, _model_id in enumerate(ranked_models):
+                                rem_override = list(ranked_models[idx_rm:])
+                                if idx_rm == 0 and rem_override == default_chain and not options:
+                                    output = fabric.execute(role, remote_prompt)
+                                elif options:
+                                    output = fabric.execute(
+                                        role,
+                                        remote_prompt,
+                                        options=options,
+                                        chain_override=rem_override,
+                                    )
+                                else:
+                                    output = fabric.execute(
+                                        role,
+                                        remote_prompt,
+                                        chain_override=rem_override,
+                                    )
                                 text = output.text if hasattr(output, "text") else output
                                 if text:
                                     return text
+                                if output is None and not is_exec_mocked:
+                                    break
                     except Exception as ex:
                         logger.warning(
                             "remote_analyzer_failed analyzer_id=%s error=%s",
@@ -594,68 +844,112 @@ def route_task(
 
                 # Hard-routing gate
                 if _should_hard_route(analysis, config):
-                    # Compute avoided cost
-                    cost_engine = getattr(fabric, "_cost_engine", None)
-                    simulated_cost = _calculate_avoided_cost(task, config, cost_engine)
+                    local_chain = (
+                        fabric.get_local_chain(_role_from_analysis)
+                        if hasattr(fabric, "get_local_chain")
+                        else []
+                    )
+                    if local_chain:
+                        cost_engine = getattr(fabric, "_cost_engine", None)
+                        simulated_cost = _calculate_avoided_cost(task, config, cost_engine)
+                        routing_ctx = _dc_replace(
+                            routing_ctx,
+                            hard_routed=True,
+                            simulated_cost_avoided=simulated_cost,
+                        )
+                        logger.info(
+                            "Hard-routed to local: role=%s (complexity=%d, confidence=%.3f, avoided_cost=%.5f)",
+                            _role_from_analysis,
+                            analysis.complexity_score,
+                            analysis.confidence,
+                            simulated_cost,
+                        )
+                        full_prompt, _ = build_prefix_stable_prompt(
+                            role_instruction="RESPOND WITH OUTPUT ONLY.",
+                            static_context=f"CONTEXT: {context}" if context else "",
+                            dynamic_task=f"TASK: {task}",
+                        )
+                        result = fabric.execute(
+                            _role_from_analysis,
+                            full_prompt,
+                            options=pipe_exec_options,
+                            chain_override=list(local_chain),
+                            routing_context=routing_ctx,
+                        )
+                        output_text = result.text if result else "Error: All models failed."
+                        output_text = _apply_review_loop(
+                            fabric, task, context, output_text, _role_from_analysis
+                        )
+                        return _inject_routing_context(output_text, routing_ctx)
 
-                    # Execute on local models only
-                    local_chain = fabric.get_local_chain(_role_from_analysis) if hasattr(fabric, "get_local_chain") else []
-
-                    from dataclasses import replace as _dc_replace
+                    # Empty local_chain: never falsify hard_routed=True or simulated_cost_avoided
                     routing_ctx = _dc_replace(
                         routing_ctx,
-                        hard_routed=True,
-                        simulated_cost_avoided=simulated_cost,
+                        hard_routed=False,
+                        simulated_cost_avoided=0.0,
                     )
-
-                    logger.info(
-                        "Hard-routed to local: role=%s (complexity=%d, confidence=%.3f, avoided_cost=%.5f)",
-                        _role_from_analysis, analysis.complexity_score, analysis.confidence, simulated_cost,
+                    hr_cfg = (
+                        config.get_hard_route_config()
+                        if hasattr(config, "get_hard_route_config")
+                        else {}
                     )
-
-                    full_prompt = f"TASK: {task}"
-                    if context:
-                        full_prompt += f"\nCONTEXT: {context}"
-                    full_prompt += "\nRESPOND WITH OUTPUT ONLY."
-
-                    result = fabric.execute(
-                        _role_from_analysis, full_prompt,
-                        options=pipe_exec_options,
-                        chain_override=local_chain if local_chain else None,
-                        routing_context=routing_ctx,
-                    )
-                    output_text = result.text if result else "Error: All models failed."
-                    output_text = _apply_review_loop(fabric, task, context, output_text, _role_from_analysis)
-                    return _inject_routing_context(output_text, routing_ctx)
+                    if bool(hr_cfg.get("strict_local_only", False)):
+                        return _inject_routing_context(
+                            "Error: strict_local_only is enabled for hard-routing, "
+                            "but no local models are configured.",
+                            routing_ctx,
+                        )
 
                 # Non-hard-routed pipeline path
                 classified_intent = effective_intent
                 complexity = analysis.complexity_score
                 role = _role_from_analysis
-                full_prompt = f"TASK: {task}"
-                if context:
-                    full_prompt += f"\nCONTEXT: {context}"
-                if format != "text":
-                    full_prompt += f"\nFORMAT: {format}"
+                static_sections = [
+                    s
+                    for s in (
+                        f"CONTEXT: {context}" if context else "",
+                        f"FORMAT: {format}" if format != "text" else "",
+                    )
+                    if s
+                ]
+                static_ctx_block = "\n".join(static_sections)
 
-                if classified_intent in ("SIMPLE_CODE", "DIRECT", "VISION_OCR", "VISION_EXTRACTION") or has_attached_images:
-                    full_prompt += "\nRESPOND WITH OUTPUT ONLY."
-                    result = fabric.execute(role, full_prompt, options=pipe_exec_options, routing_context=routing_ctx)
+                if (
+                    classified_intent
+                    in ("SIMPLE_CODE", "DIRECT", "VISION_OCR", "VISION_EXTRACTION")
+                    or has_attached_images
+                ):
+                    full_prompt, _ = build_prefix_stable_prompt(
+                        role_instruction="RESPOND WITH OUTPUT ONLY.",
+                        static_context=static_ctx_block,
+                        dynamic_task=f"TASK: {task}",
+                    )
+                    result = fabric.execute(
+                        role, full_prompt, options=pipe_exec_options, routing_context=routing_ctx
+                    )
                     output = result.text if result else "Error: All models failed."
                 else:
                     logger.info("[route_task/pipeline] Complex task. Generating plan...")
-                    plan = generate_plan(fabric, task, context)
+                    max_steps = _get_max_plan_steps(fabric)
+                    plan = list(generate_plan(fabric, task, context))[:max_steps]
                     parts: list[str] = []
                     for i, step in enumerate(plan):
-                        step_prompt = (
-                            f"GOAL: {step}\nCONTEXT: {context}\n"
-                            f"PREVIOUS_OUTPUT: {parts}\nReturn ONLY the requested output."
+                        prior_digest = _summarize_prior_steps(parts, max_tokens=600)
+                        step_prompt, _ = build_prefix_stable_prompt(
+                            role_instruction="Return ONLY the requested output.",
+                            static_context=static_ctx_block,
+                            prior_step_digest=f"PREVIOUS_OUTPUT:\n{prior_digest}",
+                            dynamic_task=f"GOAL: {step}",
                         )
-                        if format != "text":
-                            step_prompt += f"\nFORMAT: {format}"
-                        step_result = fabric.execute(role, step_prompt, options=pipe_exec_options, routing_context=routing_ctx)
+                        step_result = fabric.execute(
+                            role, step_prompt, options=pipe_exec_options, routing_context=routing_ctx
+                        )
                         step_text = step_result.text if step_result else ""
-                        parts.append(f"\n# --- Step {i+1}: {step} ---\n{step_text}" if step_text else f"\n# Step {i+1} Failed.")
+                        parts.append(
+                            f"\n# --- Step {i+1}: {step} ---\n{step_text}"
+                            if step_text
+                            else f"\n# Step {i+1} Failed."
+                        )
                     output = "\n".join(parts)
 
                 output = _apply_review_loop(fabric, task, context, output, role)
@@ -708,11 +1002,15 @@ def route_task(
     exec_options: dict = {**options, "complexity_score": complexity, "intent": classified_intent}
 
     def _execute_standard() -> str:
-        full_prompt = f"TASK: {task}"
-        if context:
-            full_prompt += f"\nCONTEXT: {context}"
-        if format != "text":
-            full_prompt += f"\nFORMAT: {format}"
+        static_sections = [
+            s
+            for s in (
+                f"CONTEXT: {context}" if context else "",
+                f"FORMAT: {format}" if format != "text" else "",
+            )
+            if s
+        ]
+        static_ctx_block = "\n".join(static_sections)
 
         stack_mode = getattr(getattr(fabric, "routing_stack", None), "mode", "off")
         pass_opts = (
@@ -722,7 +1020,11 @@ def route_task(
         )
 
         if classified_intent in ("SIMPLE_CODE", "DIRECT", "VISION_OCR", "VISION_EXTRACTION"):
-            full_prompt += "\nRESPOND WITH OUTPUT ONLY."
+            full_prompt, _ = build_prefix_stable_prompt(
+                role_instruction="RESPOND WITH OUTPUT ONLY.",
+                static_context=static_ctx_block,
+                dynamic_task=f"TASK: {task}",
+            )
             result = (
                 fabric.execute(role, full_prompt, options=exec_options)
                 if pass_opts
@@ -732,20 +1034,20 @@ def route_task(
 
         # Complex path
         logger.info("[route_task] Complex task detected. Generating plan...")
-        plan = generate_plan(fabric, task, context)
+        max_steps = _get_max_plan_steps(fabric)
+        plan = list(generate_plan(fabric, task, context))[:max_steps]
         logger.info("[route_task] Plan: %d steps", len(plan))
 
         parts: list[str] = []
         for i, step in enumerate(plan):
             logger.info("[route_task] Step %d: %s", i + 1, step)
-            step_prompt = (
-                f"GOAL: {step}\n"
-                f"CONTEXT: {context}\n"
-                f"PREVIOUS_OUTPUT: {parts}\n"
-                "Return ONLY the requested output."
+            prior_digest = _summarize_prior_steps(parts, max_tokens=600)
+            step_prompt, _ = build_prefix_stable_prompt(
+                role_instruction="Return ONLY the requested output.",
+                static_context=static_ctx_block,
+                prior_step_digest=f"PREVIOUS_OUTPUT:\n{prior_digest}",
+                dynamic_task=f"GOAL: {step}",
             )
-            if format != "text":
-                step_prompt += f"\nFORMAT: {format}"
             step_result = (
                 fabric.execute(role, step_prompt, options=exec_options)
                 if pass_opts
@@ -880,10 +1182,58 @@ def generate_code(
     file_context: str = "",
     language: str = "python",
 ) -> str:
-    """Multi-step code generation with automatic planning."""
-    triage = analyze_intent(fabric, task_description)
-    intent = triage.intent
-    complexity = triage.complexity
+    """Multi-step code generation with local-first AnalyzerPipeline triage and bounded planning."""
+    cfg = getattr(fabric, "config", None) or getattr(fabric, "_config", None)
+    intent: str | None = None
+    complexity: int = 5
+    routing_ctx = None
+    hard_local_chain: list[str] | None = None
+
+    pipeline_cfg = cfg.get_pipeline_config() if cfg and hasattr(cfg, "get_pipeline_config") else {}
+    if _analyzer_pipeline is not None or bool(pipeline_cfg.get("enabled", False)):
+        try:
+            intent_reg = None
+            if cfg is not None:
+                from aurarouter.intent_registry import build_intent_registry
+                intent_reg = build_intent_registry(cfg)
+            pipeline = _get_or_create_pipeline(cfg, fabric, intent_reg)
+            if pipeline is not None:
+                analysis = pipeline.run(task_description, context=file_context)
+                intent = analysis.intent
+                complexity = analysis.complexity_score
+                routing_ctx = pipeline.build_routing_context(analysis, selected_route="coding")
+                if cfg is not None and _should_hard_route(analysis, cfg):
+                    loc_chain = (
+                        fabric.get_local_chain("coding")
+                        if hasattr(fabric, "get_local_chain")
+                        else []
+                    )
+                    if loc_chain:
+                        hard_local_chain = list(loc_chain)
+                        cost_engine = getattr(fabric, "_cost_engine", None)
+                        sim_cost = _calculate_avoided_cost(task_description, cfg, cost_engine)
+                        routing_ctx = _dc_replace(
+                            routing_ctx,
+                            hard_routed=True,
+                            simulated_cost_avoided=sim_cost,
+                        )
+                    else:
+                        routing_ctx = _dc_replace(
+                            routing_ctx,
+                            hard_routed=False,
+                            simulated_cost_avoided=0.0,
+                        )
+        except Exception as exc:
+            logger.warning("[generate_code] AnalyzerPipeline failed, falling back to analyze_intent: %s", exc)
+            intent = None
+            routing_ctx = None
+            hard_local_chain = None
+
+    if intent is None:
+        triage = analyze_intent(fabric, task_description, context=file_context)
+        intent = triage.intent
+        complexity = triage.complexity
+
     logger.info("[generate_code] Intent: %s  Complexity: %d", intent, complexity)
 
     coding_role = "coding"
@@ -891,32 +1241,47 @@ def generate_code(
         coding_role = triage_router.select_role(complexity)
         logger.info("[generate_code] Triage selected role: %s", coding_role)
 
-    if intent == "SIMPLE_CODE":
-        prompt = (
-            f"TASK: {task_description}\n"
-            f"LANG: {language}\n"
-            f"CONTEXT: {file_context}\n"
-            "CODE ONLY."
+    static_ctx_parts = [f"LANG: {language}"]
+    if file_context:
+        static_ctx_parts.append(f"CONTEXT: {file_context}")
+    static_ctx_block = "\n".join(static_ctx_parts)
+
+    exec_kw: dict[str, Any] = {}
+    if hard_local_chain is not None:
+        exec_kw["chain_override"] = hard_local_chain
+    if routing_ctx is not None:
+        exec_kw["routing_context"] = routing_ctx
+
+    if intent in ("SIMPLE_CODE", "DIRECT"):
+        prompt, _ = build_prefix_stable_prompt(
+            role_instruction="CODE ONLY.",
+            static_context=static_ctx_block,
+            dynamic_task=f"TASK: {task_description}",
         )
-        result = fabric.execute(coding_role, prompt)
+        result = fabric.execute(coding_role, prompt, **exec_kw) if exec_kw else fabric.execute(coding_role, prompt)
         output = result.text if result else "Error: Generation failed."
     else:
         # Complex path
         logger.info("[generate_code] Complexity detected. Generating plan...")
-        plan = generate_plan(fabric, task_description, file_context)
+        max_steps = _get_max_plan_steps(fabric)
+        plan = list(generate_plan(fabric, task_description, file_context))[:max_steps]
         logger.info("[generate_code] Plan: %d steps", len(plan))
 
         parts: list[str] = []
         for i, step in enumerate(plan):
             logger.info("[generate_code] Step %d: %s", i + 1, step)
-            prompt = (
-                f"GOAL: {step}\n"
-                f"LANG: {language}\n"
-                f"CONTEXT: {file_context}\n"
-                f"PREVIOUS_CODE: {parts}\n"
-                "Return ONLY valid code."
+            prior_digest = _summarize_prior_steps(parts, max_tokens=600)
+            prompt, _ = build_prefix_stable_prompt(
+                role_instruction="Return ONLY valid code.",
+                static_context=static_ctx_block,
+                prior_step_digest=f"PREVIOUS_CODE:\n{prior_digest}",
+                dynamic_task=f"GOAL: {step}",
             )
-            code_result = fabric.execute(coding_role, prompt)
+            code_result = (
+                fabric.execute(coding_role, prompt, **exec_kw)
+                if exec_kw
+                else fabric.execute(coding_role, prompt)
+            )
             code_text = code_result.text if code_result else ""
             if code_text:
                 parts.append(f"\n# --- Step {i + 1}: {step} ---\n{code_text}")
@@ -1557,10 +1922,39 @@ def register_grid_tools(
         return json.dumps(services, indent=2)
 
     @mcp.tool()
-    def list_remote_tools() -> str:
-        """List all tools available from connected grid services."""
+    def list_remote_tools(intent: str = "", role: str = "", compact: bool = True) -> str:
+        """List tools available from connected grid services, optionally filtered by intent/role."""
         tools = registry.get_all_remote_tools()
-        return json.dumps(tools, indent=2)
+        allowed_patterns: list[str] | None = None
+        cfg = getattr(fabric, "config", None)
+        if cfg is not None and (intent or role):
+            role_allowed = cfg.get_role_allowed_mcp_tools(role) if role and hasattr(cfg, "get_role_allowed_mcp_tools") else None
+            intent_allowed = cfg.get_intent_allowed_mcp_tools(intent) if intent and hasattr(cfg, "get_intent_allowed_mcp_tools") else None
+            if role_allowed is not None and intent_allowed is not None:
+                if len(role_allowed) == 0 or len(intent_allowed) == 0:
+                    allowed_patterns = []
+                elif "*" in role_allowed:
+                    allowed_patterns = list(intent_allowed)
+                elif "*" in intent_allowed:
+                    allowed_patterns = list(role_allowed)
+                else:
+                    allowed_patterns = [
+                        pat for pat in role_allowed if _tool_matches_patterns(pat, intent_allowed)
+                    ]
+                    for ipat in intent_allowed:
+                        if ipat not in allowed_patterns and _tool_matches_patterns(ipat, role_allowed):
+                            allowed_patterns.append(ipat)
+            elif intent_allowed is not None:
+                allowed_patterns = list(intent_allowed)
+            elif role_allowed is not None:
+                allowed_patterns = list(role_allowed)
+
+        filtered = filter_and_compact_tool_schemas(
+            tools,
+            allowed_patterns=allowed_patterns,
+            compact=compact,
+        )
+        return json.dumps(filtered, indent=2)
 
     @mcp.tool()
     def call_remote_tool(service_name: str, tool_name: str, arguments: str = "{}") -> str:

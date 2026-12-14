@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -27,9 +28,11 @@ class TraceLogger:
         self,
         trace_dir: Path | None = None,
         event_reporter: Any | None = None,
+        trace_stateless_requests: bool = False,
     ) -> None:
         self.trace_dir = trace_dir or self.DEFAULT_TRACE_DIR
         self._event_reporter = event_reporter
+        self.trace_stateless_requests = trace_stateless_requests
         self._lock = threading.Lock()
         self._drain_cond = threading.Condition(self._lock)
         self._pending_writes = 0
@@ -49,23 +52,41 @@ class TraceLogger:
             except Exception as exc:
                 logger.error("Failed to write to trace file %s: %s", trace_file, exc)
 
-    def log_stage(self, session_id: str, stage_type: str, payload: dict[str, Any]) -> None:
+    def log_stage(
+        self,
+        session_id: str,
+        stage_type: str,
+        payload: dict[str, Any],
+        trace_stateless_requests: bool | None = None,
+    ) -> str | None:
         """Append a single execution stage to the session's trace file.
 
         Args:
             session_id: The ID of the session.
             stage_type: Type of the stage (e.g. 'intent_classification', 'circuit_breaker').
             payload: JSON serializable dictionary containing the trace data.
+            trace_stateless_requests: Optional per-call override to generate a
+                ``stateless-<hex>`` session ID when *session_id* is empty.
+
+        Returns:
+            The effective session ID written, or ``None`` if the stage was dropped.
         """
+        allow_stateless = (
+            self.trace_stateless_requests
+            if trace_stateless_requests is None
+            else trace_stateless_requests
+        )
         if not session_id:
-            return
+            if not allow_stateless:
+                return None
+            session_id = f"stateless-{uuid.uuid4().hex[:12]}"
 
         trace_file = self._get_trace_file(session_id)
         try:
             serialized = json.dumps({"stage_type": stage_type, "payload": payload}) + "\n"
         except Exception as exc:
             logger.error("Failed to serialize trace stage %s: %s", stage_type, exc)
-            return
+            return None
 
         reporter = self._event_reporter
         if reporter is not None and hasattr(reporter, "submit"):
@@ -83,7 +104,7 @@ class TraceLogger:
 
             try:
                 reporter.submit(_async_write)
-                return
+                return session_id
             except Exception:
                 with self._drain_cond:
                     self._pending_writes = max(0, self._pending_writes - 1)
@@ -91,6 +112,7 @@ class TraceLogger:
                         self._drain_cond.notify_all()
 
         self._write_line(trace_file, serialized)
+        return session_id
 
     def flush(self, timeout: float = 2.0) -> None:
         """Wait for any queued asynchronous trace writes to hit disk."""

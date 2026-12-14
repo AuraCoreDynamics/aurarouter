@@ -3,10 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    pass
+from typing import Any
 
 
 @dataclass
@@ -32,6 +29,9 @@ class GenerateResult:
     logprobs: list[float] | None = None
     rate_limit: Any | None = None  # RateLimitSnapshot | None — v2.1
     ttft_s: float | None = None
+    cached_input_tokens: int = 0
+    cache_creation_tokens: int = 0
+    reasoning_tokens: int = 0
 
     def __str__(self) -> str:
         return self.text
@@ -64,3 +64,11 @@ class UsageRecord:
     is_cloud: bool
     simulated_cost_avoided: float = 0.0
     complexity_score: int = 0
+    cached_input_tokens: int = 0
+    cache_creation_tokens: int = 0
+    reasoning_tokens: int = 0
+    request_id: str = ""
+    fallback_hop: int = 0
+    hard_routed: bool = False
+    tokens_saved_compression: int = 0
+    actual_cost_usd: float = 0.0

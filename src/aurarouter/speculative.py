@@ -9,12 +9,15 @@ Coordinates drafter→verifier loop:
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
 from aurarouter._logging import get_logger
+from aurarouter.scorer import AuraScorer
 
 if TYPE_CHECKING:
     from aurarouter.config import ConfigLoader
@@ -101,6 +104,105 @@ class SpeculativeOrchestrator:
     @property
     def session_timeout(self) -> float:
         return float(self._get_config_value("speculative_timeout", 60.0))
+
+    @property
+    def logprob_accept_threshold(self) -> float:
+        raw = self._get_config_value("speculative_logprob_accept_threshold", -0.35)
+        if isinstance(raw, bool):
+            return -0.35
+        try:
+            val = float(raw)
+            return val if math.isfinite(val) else -0.35
+        except (TypeError, ValueError):
+            return -0.35
+
+    def _build_scorer(self) -> AuraScorer:
+        fabric_scorer = getattr(self._fabric, "_scorer", None)
+        if isinstance(fabric_scorer, AuraScorer):
+            return fabric_scorer
+        exec_cfg = self.config.config.get("execution", {})
+        scorer_cfg = exec_cfg.get("scorer", {}) if isinstance(exec_cfg, dict) else {}
+        return AuraScorer.from_config(scorer_cfg if isinstance(scorer_cfg, dict) else None)
+
+    def _evaluate_local_draft_fastpath(
+        self,
+        drafter_result: Any,
+        *,
+        intent: str = "",
+        response_schema: dict | str | None = None,
+    ) -> dict[str, Any] | None:
+        """Fast-verify a local draft with AuraScorer + token logprobs before calling a verifier.
+
+        1. Reject structurally broken outputs (empty, repetition loop, unclosed fences,
+           broken JSON/schema, invalid fenced Python syntax) immediately with 0 judge calls.
+        2. Accept valid outputs immediately when finite token logprobs satisfy
+           mean >= logprob_accept_threshold and min >= -2.5 (0 verifier calls).
+        3. Otherwise return None to proceed to AuraXLM MCP verify_draft or single-pass judge.
+        """
+        text = getattr(drafter_result, "text", None) or ""
+        tokens = getattr(drafter_result, "tokens", None) or []
+        total_toks = max(1, len(tokens))
+
+        schema_dict: dict[str, Any] | None = None
+        if isinstance(response_schema, dict):
+            schema_dict = response_schema
+        elif isinstance(response_schema, str) and response_schema.strip():
+            try:
+                parsed_schema = json.loads(response_schema)
+                if isinstance(parsed_schema, dict):
+                    schema_dict = parsed_schema
+            except (json.JSONDecodeError, ValueError, TypeError):
+                schema_dict = None
+
+        stripped = text.strip()
+        looks_like_json = (
+            stripped.startswith("{")
+            or stripped.startswith("[{")
+            or stripped.startswith('["')
+            or stripped == "["
+        )
+
+        scorer = self._build_scorer()
+        verdict = scorer.evaluate(
+            text,
+            intent=intent,
+            json_mode=(schema_dict is not None or looks_like_json),
+            response_schema=schema_dict,
+        )
+        if not verdict.passed:
+            return {
+                "accepted": False,
+                "accepted_count": 0,
+                "total_tokens": total_toks,
+                "reason": verdict.failure_kind or "scorer_rejected",
+                "diagnostic": verdict.diagnostic,
+                "fastpath": "scorer_reject",
+            }
+
+        raw_logprobs = getattr(drafter_result, "logprobs", None) or []
+        valid_lps = [
+            float(lp)
+            for lp in raw_logprobs
+            if isinstance(lp, (int, float))
+            and not isinstance(lp, bool)
+            and math.isfinite(float(lp))
+        ]
+        if len(valid_lps) > 0:
+            mean_lp = sum(valid_lps) / max(1, len(valid_lps))
+            min_lp = min(valid_lps)
+            if mean_lp >= self.logprob_accept_threshold and min_lp >= -2.5:
+                accepted_token_ids = list(tokens) if tokens else list(range(len(valid_lps)))
+                count = max(1, len(accepted_token_ids))
+                return {
+                    "accepted": True,
+                    "accepted_tokens": accepted_token_ids,
+                    "accepted_count": count,
+                    "total_tokens": count,
+                    "mean_logprob": mean_lp,
+                    "fastpath": "logprob_accept",
+                }
+
+        return None
 
     def should_trigger(self, complexity: int) -> bool:
         """Determine if speculative mode should activate for given complexity."""
@@ -251,18 +353,26 @@ class SpeculativeOrchestrator:
                     "drafter_model": drafter_model,
                 })
 
-            # Step 6: Verify via AuraXLM MCP (or fall back to local text-based verification)
-            verification = await self._verify_draft(
-                session, drafter_result, verifier_model, task
+            # Step 6: Zero-LLM fastpath gate (AuraScorer + token logprobs), then MCP/judge fallback
+            verification = self._evaluate_local_draft_fastpath(
+                drafter_result,
+                response_schema=response_schema,
             )
+            if verification is None:
+                verification = await self._verify_draft(
+                    session, drafter_result, verifier_model, task
+                )
 
             if verification is not None and verification.get("accepted", False):
                 session.accepted_tokens.extend(
                     verification.get("accepted_tokens", [])
                 )
-                total = verification.get("total_tokens", 1)
-                accepted = verification.get("accepted_count", 0)
-                session.acceptance_rate = accepted / max(total, 1)
+                total = max(1, int(verification.get("total_tokens", 1) or 1))
+                accepted = max(0, int(verification.get("accepted_count", 0) or 0))
+                raw_rate = float(accepted) / max(1, total)
+                session.acceptance_rate = (
+                    min(1.0, max(0.0, raw_rate)) if math.isfinite(raw_rate) else 0.0
+                )
                 self.complete_session(session.session_id)
                 return {
                     "session_id": session.session_id,
@@ -273,20 +383,25 @@ class SpeculativeOrchestrator:
                     "verifier_model": verifier_model,
                 }
 
-            # Step 7: Rejection — emit correction and fall back to verifier
+            # Step 7: Rejection — emit correction and fall back to verifier (at most 1 verifier call)
             if correction_callback is not None:
-                correction_callback({
+                event_payload: dict[str, Any] = {
                     "session_id": session.session_id,
                     "correction_position": verification.get("accepted_count", 0) if verification else 0,
                     "reason": "verifier_rejection",
-                })
+                }
+                if verification and verification.get("reason"):
+                    event_payload["failure_kind"] = verification["reason"]
+                correction_callback(event_payload)
 
             session.rejected_count += 1
 
-            # Fall back to verifier model directly
-            if verification and "correction_text" in verification:
+            # Fall back to verifier model directly (avoiding double verifier calls)
+            if verification and verification.get("correction_text"):
                 from aurarouter.savings.models import GenerateResult
                 verifier_result = GenerateResult(text=verification["correction_text"])
+            elif verification and verification.get("judge_attempted"):
+                verifier_result = None
             else:
                 verifier_result = self._fabric.execute(
                     "reasoning", full_prompt, chain_override=[verifier_model], **drafter_kw
@@ -332,7 +447,6 @@ class SpeculativeOrchestrator:
             )
             if xlm_clients:
                 try:
-                    import json
                     client = xlm_clients[0]
                     result = client.call_tool("auraxlm.verify_draft", {
                         "draft": {
@@ -386,8 +500,20 @@ class SpeculativeOrchestrator:
         )
         
         judge_result = self._fabric.execute("reasoning", verify_prompt, chain_override=[verifier_model])
-        
+
         if judge_result and judge_result.text and judge_result.text.strip().upper() == "ACCEPT":
-            return {"accepted": True, "accepted_count": len(drafter_result.tokens) if drafter_result.tokens else 1, "total_tokens": len(drafter_result.tokens) if drafter_result.tokens else 1}
-        else:
-            return {"accepted": False, "accepted_count": 0, "total_tokens": 1, "correction_text": judge_result.text if judge_result else ""}
+            tok_len = max(1, len(drafter_result.tokens)) if drafter_result.tokens else 1
+            return {
+                "accepted": True,
+                "accepted_tokens": list(drafter_result.tokens) if drafter_result.tokens else [],
+                "accepted_count": tok_len,
+                "total_tokens": tok_len,
+                "judge_attempted": True,
+            }
+        return {
+            "accepted": False,
+            "accepted_count": 0,
+            "total_tokens": max(1, len(drafter_result.tokens) if drafter_result.tokens else 1),
+            "correction_text": judge_result.text if (judge_result and judge_result.text) else "",
+            "judge_attempted": True,
+        }

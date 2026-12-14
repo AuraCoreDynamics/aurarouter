@@ -5,8 +5,18 @@ AuraRouter v0.6.0 (§4)
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
+
+_INTENT_OUTPUT_TOKEN_ESTIMATES: dict[str, int] = {
+    "DIRECT": 192,
+    "SIMPLE_CODE": 384,
+    "REVIEW": 512,
+    "COMPLEX_REASONING": 1024,
+    "VISION_OCR": 256,
+    "VISION_EXTRACTION": 256,
+}
 
 
 def complexity_to_band(complexity: float | int) -> int:
@@ -18,6 +28,19 @@ def complexity_to_band(complexity: float | int) -> int:
     return 2
 
 
+def estimate_output_tokens_for_intent(intent: str = "DIRECT", complexity_score: int = 5) -> int:
+    """Estimate expected output tokens deterministically from intent and complexity."""
+    key = (intent or "").strip().upper()
+    if key in _INTENT_OUTPUT_TOKEN_ESTIMATES:
+        return _INTENT_OUTPUT_TOKEN_ESTIMATES[key]
+    c = max(1, min(10, int(complexity_score)))
+    if c <= 3:
+        return 192
+    if c <= 7:
+        return 512
+    return 1024
+
+
 @dataclass(frozen=True, slots=True)
 class CandidateEvalContext:
     """Immutable per-request evaluation context passed through Stage 1 & Stage 2."""
@@ -26,7 +49,8 @@ class CandidateEvalContext:
     intent: str = "DIRECT"
     complexity_score: int = 5
     estimated_input_tokens: int = 0
-    estimated_output_tokens: int = 512
+    estimated_output_tokens: int = 0
+    cacheable_prefix_ratio: float = 0.0
     required_capabilities: frozenset[str] = frozenset()
     effective_data_categories: frozenset[str] = frozenset()
     sovereignty_verdict_open: bool = True
@@ -39,6 +63,19 @@ class CandidateEvalContext:
     deterministic_seed: int | None = None
     max_vram_gb: float | None = None
     quant: str = "q4_k_m"
+
+    def effective_output_tokens(self) -> int:
+        """Return explicit output token estimate or intent/complexity-derived estimate."""
+        if self.estimated_output_tokens > 0:
+            return self.estimated_output_tokens
+        return estimate_output_tokens_for_intent(self.intent, self.complexity_score)
+
+    def clamped_cacheable_prefix_ratio(self) -> float:
+        """Return cacheable_prefix_ratio safely clamped to [0.0, 1.0]."""
+        val = self.cacheable_prefix_ratio
+        if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val):
+            return 0.0
+        return min(1.0, max(0.0, float(val)))
 
 
 @dataclass(frozen=True, slots=True)

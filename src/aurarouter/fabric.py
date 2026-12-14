@@ -1,21 +1,29 @@
 import asyncio
 import contextvars
+import hashlib
+import importlib
 import inspect
+import math
 import os
 import queue
 import random
 import threading
 import time
+import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, Optional
 
+import httpx
+
 from aurarouter._logging import get_logger
+from aurarouter.budgeter import PreDispatchBudgeter, resolve_effective_context_limit
 from aurarouter.circuit_breaker import CircuitBreakerRegistry
 from aurarouter.config import ConfigLoader
 from aurarouter.errors import (
     ContextLengthExceededError,
+    ProviderTransientError,
     RateLimitExceededError,
 )
 from aurarouter.event_reporter import EventReporter
@@ -25,10 +33,14 @@ from aurarouter.models.routing_context import RoutingContext
 from aurarouter.providers import BaseProvider, get_provider
 from aurarouter.providers.ollama import OllamaProvider
 from aurarouter.ratelimit import RateLimitQuota, RateLimitTracker, RateState
+from aurarouter.ratelimit.state_store import CooldownStateStore
 from aurarouter.routing_schema import (
+    normalize_context_budget_config,
     normalize_failover_projection_config,
     normalize_rate_limits_config,
+    normalize_resilience_config,
     normalize_routing_stack_config,
+    normalize_scorer_config,
     normalize_streaming_config,
 )
 from aurarouter.routing_stack import (
@@ -38,7 +50,12 @@ from aurarouter.routing_stack import (
     RoutingPolicyStack,
 )
 from aurarouter.savings.models import GenerateResult, UsageRecord
-from aurarouter.savings.pricing import resolve_canonical_vendor
+from aurarouter.savings.pricing import (
+     PricingCatalog,
+    is_cloud_tier,
+    resolve_canonical_vendor,
+)
+from aurarouter.scorer import AuraScorer
 from aurarouter.sessions.projector import (
     SessionProjector,
     TargetContextBudget,
@@ -192,7 +209,7 @@ def _emit_otel_routing_attributes(
 ) -> None:
     """Attach OpenTelemetry GenAI semantic attributes to the active span if present."""
     try:
-        from opentelemetry import trace  # type: ignore[import-not-found]
+        trace = importlib.import_module("opentelemetry.trace")
 
         span = trace.get_current_span()
         if span is not None and span.is_recording():
@@ -203,6 +220,112 @@ def _emit_otel_routing_attributes(
             span.set_attribute("aurarouter.projection.applied", bool(projection_applied))
     except Exception:
         pass
+
+
+def _nonneg_int(val: Any, default: int = 0) -> int:
+    """Coerce an arbitrary value to a clamped non-negative integer (>= 0)."""
+    if val is None or isinstance(val, bool):
+        return max(0, default)
+    if isinstance(val, int):
+        return max(0, val)
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            return max(0, default)
+        return max(0, int(val))
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return max(0, default)
+        try:
+            return max(0, int(stripped))
+        except ValueError:
+            return max(0, default)
+    return max(0, default)
+
+
+def _finite_nonneg_float(val: Any, default: float = 0.0) -> float:
+    """Coerce an arbitrary value to a finite non-negative float (>= 0.0)."""
+    if val is None or isinstance(val, bool):
+        return max(0.0, default)
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return max(0.0, default)
+    if not math.isfinite(fval):
+        return max(0.0, default)
+    return max(0.0, fval)
+
+
+def _provider_accepts_kwarg(fn: Any, kwarg_name: str) -> bool:
+    """Return True only when *fn* explicitly declares *kwarg_name* in its signature."""
+    if not callable(fn):
+        return False
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    return kwarg_name in sig.parameters
+
+
+def _attach_lane_context(
+    routing_context: Any,
+    lane_context: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Thread optional domain-agnostic lane_context onto routing_context non-destructively."""
+    if not isinstance(lane_context, dict):
+        return None
+    clean_lane = dict(lane_context)
+    if routing_context is None:
+        return clean_lane
+    if isinstance(routing_context, dict):
+        existing = routing_context.get("lane_context")
+        if isinstance(existing, dict):
+            merged = dict(existing)
+            merged.update(clean_lane)
+            routing_context["lane_context"] = merged
+        else:
+            routing_context["lane_context"] = clean_lane
+        return clean_lane
+
+    meta = getattr(routing_context, "metadata", None)
+    if isinstance(meta, dict):
+        existing = meta.get("lane_context")
+        if isinstance(existing, dict):
+            merged = dict(existing)
+            merged.update(clean_lane)
+            meta["lane_context"] = merged
+        else:
+            meta["lane_context"] = clean_lane
+    try:
+        setattr(routing_context, "lane_context", clean_lane)
+    except Exception:
+        pass
+    return clean_lane
+
+
+def _build_tail_continuation_messages(
+    base_messages: list[dict[str, Any]],
+    accumulated_text: str,
+    max_tail_chars: int = 4000,
+) -> list[dict[str, Any]]:
+    """Build bounded continuation history without re-sending unbounded growing output."""
+    messages_with_partial = list(base_messages)
+    safe_limit = max(256, int(max_tail_chars))
+    if len(accumulated_text) > safe_limit:
+        tail_snippet = (
+            f"[... {len(accumulated_text) - safe_limit} earlier chars omitted ...]\n"
+            f"{accumulated_text[-safe_limit:]}"
+        )
+    else:
+        tail_snippet = accumulated_text
+    messages_with_partial.append({"role": "assistant", "content": tail_snippet})
+    messages_with_partial.append(
+        {
+            "role": "user",
+            "content": "Continue seamlessly from the exact point where your previous output ended.",
+        }
+    )
+    return messages_with_partial
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +361,7 @@ class _TokenBucketRateLimiter:
             return True
         with self._lock:
             now = time.monotonic()
-            elapsed = now - self._last_refill
+            elapsed = max(0.0, now - self._last_refill)
             self._last_refill = now
             # Refill at rate of max_per_minute tokens per 60 seconds
             self._tokens = min(
@@ -333,6 +456,13 @@ class ComputeFabric:
         self._routing_advisors = kwargs.get("routing_advisors")
         self._sovereignty_gate = kwargs.get("sovereignty_gate")
         self._rag_pipeline = kwargs.get("rag_pipeline")
+        self._runtime_registry = kwargs.get("runtime_registry")
+        self._cost_engine = kwargs.get("cost_engine")
+        self._pricing_catalog = PricingCatalog(
+            config_resolver=getattr(config, "get_model_pricing", None)
+        )
+        self._explicit_rate_tracker = kwargs.get("rate_limit_tracker") is not None
+        self._explicit_cooldown_store: CooldownStateStore | None = kwargs.get("cooldown_state_store")
         # TG6: Rate limiters for outbound XLM calls (default 50/min aug, 200/min usage)
         xlm_rl = config.config.get("xlm_rate_limit_per_minute", 50)
         usage_rl = config.config.get("usage_rate_limit_per_minute", 200)
@@ -348,7 +478,16 @@ class ComputeFabric:
             max_queue_depth=int(config.config.get("event_reporter_max_queue_depth", 256)),
         )
         from aurarouter.trace_logger import TraceLogger
-        self._trace_logger = TraceLogger(event_reporter=self._event_reporter)
+        telemetry_cfg = config.config.get("telemetry", {})
+        trace_stateless = bool(
+            telemetry_cfg.get("trace_stateless_requests", False)
+            if isinstance(telemetry_cfg, dict)
+            else False
+        )
+        self._trace_logger = TraceLogger(
+            event_reporter=self._event_reporter,
+            trace_stateless_requests=trace_stateless,
+        )
         self._trace_lock = threading.Lock()
         if self._budget_manager is not None and hasattr(self._budget_manager, "set_event_reporter"):
             self._budget_manager.set_event_reporter(self._event_reporter)
@@ -359,20 +498,27 @@ class ComputeFabric:
         _rc_raw = int(_rc_env) if _rc_env is not None and _rc_env.strip().isdigit() else int(_rc_cfg)
         self._replica_count: int = max(1, min(100, _rc_raw))
         # T7.1: Circuit breaker registry for provider fault tolerance
-        _cb_threshold = int(config.config.get("resilience", {}).get("failure_threshold", 5))
-        _cb_timeout = float(config.config.get("resilience", {}).get("reset_timeout", 60.0))
+        res_cfg = self._get_resilience_cfg()
+        _cb_threshold = int(res_cfg.get("failure_threshold", 5))
+        _cb_timeout = float(res_cfg.get("reset_timeout", 60.0))
         self._circuit_breakers = kwargs.get("circuit_breakers") or CircuitBreakerRegistry(
             failure_threshold=_cb_threshold, reset_timeout=_cb_timeout,
         )
 
-        # v2.1: Lock-free posterior cache, multi-dimensional GCRA rate tracker,
-        # two-stage composable RoutingPolicyStack, and O(N) SessionProjector.
+        # v2.1 / v2.2: Lock-free posterior cache, multi-dimensional GCRA rate tracker,
+        # CooldownStateStore persistence, RoutingPolicyStack, SessionProjector,
+        # PreDispatchBudgeter, and AuraScorer.
         self._posterior_cache = kwargs.get("posterior_cache") or PosteriorSnapshotCache()
         if self._feedback_store is not None and not kwargs.get("posterior_cache"):
             self._posterior_cache.hydrate_async(self._feedback_store, self._event_reporter)
-        self._rate_limit_tracker: RateLimitTracker = kwargs.get("rate_limit_tracker") or RateLimitTracker(replica_count=self._replica_count)
+        self._cooldown_store: CooldownStateStore | None = None
+        self._rate_limit_tracker: RateLimitTracker = kwargs.get("rate_limit_tracker") or RateLimitTracker(
+            replica_count=self._replica_count
+        )
         self._routing_stack: RoutingPolicyStack
         self._session_projector: SessionProjector
+        self._budgeter: PreDispatchBudgeter
+        self._scorer: AuraScorer
         self._last_routing_trace: RoutingDecisionTrace | None = None
         self._refresh_v2_routing_components(reset_tracker=True)
 
@@ -422,6 +568,44 @@ class ComputeFabric:
             if isinstance(res, dict):
                 return res
         return normalize_streaming_config(getattr(self._config, "config", None))
+
+    def _get_budget_cfg(self) -> dict[str, Any]:
+        fn = getattr(self._config, "get_context_budget_config", None)
+        if callable(fn):
+            res = fn()
+            if isinstance(res, dict):
+                return res
+        return normalize_context_budget_config(getattr(self._config, "config", None))
+
+    def _get_scorer_cfg(self) -> dict[str, Any]:
+        fn = getattr(self._config, "get_scorer_config", None)
+        if callable(fn):
+            res = fn()
+            if isinstance(res, dict):
+                return res
+        return normalize_scorer_config(getattr(self._config, "config", None))
+
+    def _get_resilience_cfg(self) -> dict[str, Any]:
+        fn = getattr(self._config, "get_resilience_config", None)
+        if callable(fn):
+            res = fn()
+            if isinstance(res, dict):
+                return res
+        return normalize_resilience_config(getattr(self._config, "config", None))
+
+    def _resolve_cooldown_store(self, rl_cfg: dict[str, Any]) -> CooldownStateStore | None:
+        """Resolve CooldownStateStore without polluting global ~/.auracore state in in-memory unit tests."""
+        if self._explicit_cooldown_store is not None:
+            return self._explicit_cooldown_store
+        if not bool(rl_cfg.get("persist_cooldowns", True)):
+            return None
+        raw_rl = (getattr(self._config, "config", None) or {}).get("rate_limits")
+        explicit_state_path = raw_rl.get("state_path") if isinstance(raw_rl, dict) else None
+        if explicit_state_path:
+            return CooldownStateStore(state_path=str(explicit_state_path))
+        if getattr(self._config, "config_path", None) is not None:
+            return CooldownStateStore()
+        return None
 
     @staticmethod
     def _resolve_vendor(model_id: str, model_cfg: dict | None) -> str:
@@ -514,11 +698,15 @@ class ComputeFabric:
     def _refresh_v2_routing_components(self, reset_tracker: bool = False) -> None:
         rl_cfg = self._get_rl_cfg()
         warn_thresh = float(rl_cfg.get("default_warning_threshold", 0.80))
-        if reset_tracker:
+        self._cooldown_store = self._resolve_cooldown_store(rl_cfg)
+        if reset_tracker and not self._explicit_rate_tracker:
             self._rate_limit_tracker = RateLimitTracker(
                 replica_count=self._replica_count,
                 default_warning_threshold=warn_thresh,
+                state_store=self._cooldown_store,
             )
+        if reset_tracker and self._cooldown_store is not None:
+            self._cooldown_store.hydrate_circuit_breakers(self._circuit_breakers)
 
         # Seed static provider-level quotas
         providers_q = rl_cfg.get("providers")
@@ -567,6 +755,8 @@ class ComputeFabric:
             circuit_breakers=self._circuit_breakers,
             budget_manager=self._budget_manager,
             stack_config=stack_cfg,
+            runtime_registry=self._runtime_registry,
+            rate_limits_enabled=bool(rl_cfg.get("enabled", True)),
         )
 
         proj_cfg = self._get_proj_cfg()
@@ -575,6 +765,12 @@ class ComputeFabric:
             active_turn_head_keep_ratio=float(proj_cfg.get("active_turn_head_keep_ratio", 0.35)),
             active_turn_tail_keep_ratio=float(proj_cfg.get("active_turn_tail_keep_ratio", 0.45)),
             inject_failover_header=bool(proj_cfg.get("inject_failover_header", True)),
+            preserve_system_prefix=bool(proj_cfg.get("preserve_system_prefix", False)),
+        )
+        self._budgeter = PreDispatchBudgeter(projector=self._session_projector)
+        self._scorer = AuraScorer.from_config(self._get_scorer_cfg())
+        self._pricing_catalog = PricingCatalog(
+            config_resolver=getattr(self._config, "get_model_pricing", None)
         )
 
     @property
@@ -739,11 +935,278 @@ class ComputeFabric:
         return local
 
     def get_context_limit(self, model_id: str) -> int:
-        """Return the context limit for a specific model."""
+        """Return the resolved effective context limit for a specific model."""
         model_cfg = self._config.get_model_config(model_id)
-        if not model_cfg:
-            return 0
-        return int(model_cfg.get("context_limit") or model_cfg.get("context_window", 0))
+        return resolve_effective_context_limit(model_cfg)
+
+    def _is_model_runtime_available(self, model_id: str) -> bool:
+        """Check serverless in-process circuit + RuntimeModelRegistry availability without probing."""
+        cb = self._circuit_breakers.get_or_create(model_id)
+        if not cb.is_available():
+            return False
+        if self._runtime_registry is not None and hasattr(self._runtime_registry, "get"):
+            try:
+                entry = self._runtime_registry.get(model_id)
+                if entry is not None:
+                    status_val = getattr(entry, "operational_state", getattr(entry, "status", None))
+                    if status_val is not None and str(getattr(status_val, "value", status_val)).upper() == "OFFLINE":
+                        return False
+            except Exception:
+                pass
+        return True
+
+    def negotiate_budget(
+        self,
+        role: str = "coding",
+        *,
+        model_id: str | None = None,
+        requested_input_tokens: int = 0,
+        reserved_output_tokens: int | None = None,
+        safety_margin_ratio: float | None = None,
+        parallel_lanes: int = 1,
+        prefer_local: bool = False,
+    ) -> dict[str, Any]:
+        """Deterministically negotiate available token & concurrency headroom for a role or model.
+
+        Domain-agnostic FMoE budget-negotiation helper. All returned token counts,
+        headroom estimates, and concurrency slot estimates are clamped ``>= 0`` and finite.
+        """
+        budget_cfg = self._get_budget_cfg()
+        selected_model_id = ""
+        selected_cfg: dict[str, Any] | None = None
+
+        if model_id:
+            cfg = self._config.get_model_config(model_id)
+            if isinstance(cfg, dict):
+                selected_model_id = model_id
+                selected_cfg = cfg
+
+        if selected_cfg is None:
+            candidates = (
+                self.get_local_chain(role) if prefer_local else self._config.get_role_chain(role)
+            )
+            if not candidates and prefer_local:
+                candidates = self._config.get_role_chain(role)
+            for mid in candidates:
+                mcfg = self._config.get_model_config(mid)
+                if not isinstance(mcfg, dict):
+                    continue
+                if self._is_model_runtime_available(mid):
+                    selected_model_id = mid
+                    selected_cfg = mcfg
+                    break
+                if selected_cfg is None:
+                    selected_model_id = mid
+                    selected_cfg = mcfg
+
+        is_cloud = False
+        provider_name = ""
+        if isinstance(selected_cfg, dict):
+            provider_name = str(selected_cfg.get("provider", ""))
+            is_cloud = is_cloud_tier(
+                selected_cfg.get("hosting_tier"),
+                provider_name,
+                endpoint=selected_cfg.get("endpoint") or selected_cfg.get("mcp_endpoint"),
+            )
+
+        raw_margin = (
+            safety_margin_ratio
+            if safety_margin_ratio is not None
+            else budget_cfg.get("safety_margin_ratio", 0.08)
+        )
+        if isinstance(raw_margin, bool) or not isinstance(raw_margin, (int, float)) or not math.isfinite(raw_margin):
+            margin = 0.08
+        else:
+            margin = min(0.85, max(0.0, float(raw_margin)))
+
+        safe_reserved = _nonneg_int(
+            reserved_output_tokens
+            if reserved_output_tokens is not None
+            else budget_cfg.get("reserved_output_tokens", 2048),
+            default=2048,
+        )
+        safe_requested_in = _nonneg_int(requested_input_tokens, default=0)
+        safe_lanes = max(1, _nonneg_int(parallel_lanes, default=1))
+
+        model_ctx_limit = resolve_effective_context_limit(selected_cfg)
+        cap_key = "max_cloud_input_tokens" if is_cloud else "max_local_input_tokens"
+        configured_cap = _nonneg_int(budget_cfg.get(cap_key), default=24000 if is_cloud else 0)
+
+        if model_ctx_limit > 0 and configured_cap > 0:
+            effective_limit = min(model_ctx_limit, configured_cap)
+        else:
+            effective_limit = model_ctx_limit or configured_cap
+
+        unbounded = effective_limit <= 0
+        if unbounded:
+            effective_reserved = safe_reserved
+            usable_input_budget = 0
+            remaining_headroom = 0
+            per_lane_budget = 0
+            fits_budget = True
+        else:
+            effective_reserved = min(safe_reserved, max(0, int(effective_limit * 0.35)))
+            usable_input_budget = max(
+                0,
+                int(effective_limit * (1.0 - margin)) - effective_reserved,
+            )
+            remaining_headroom = max(0, usable_input_budget - safe_requested_in)
+            per_lane_budget = max(0, usable_input_budget // safe_lanes)
+            fits_budget = safe_requested_in <= usable_input_budget
+
+        headroom_score = 1.0
+        recommended_slots = safe_lanes if selected_model_id else 0
+        if selected_model_id and self._is_model_runtime_available(selected_model_id):
+            prov_key = self._resolve_vendor(selected_model_id, selected_cfg)
+            util = self._rate_limit_tracker.peek_utilization(
+                selected_model_id,
+                prov_key,
+                fallback_provider=provider_name,
+            )
+            raw_hr = getattr(util, "headroom_score", 1.0)
+            headroom_score = min(1.0, _finite_nonneg_float(raw_hr, default=1.0))
+            if util.state == RateState.EXHAUSTED or headroom_score <= 0.0:
+                recommended_slots = 0
+            else:
+                scaled_slots = int(math.floor(max(1.0, safe_lanes * headroom_score)))
+                if head_wait := _nonneg_int(getattr(util, "requests_waiting", 0), default=0):
+                    scaled_slots = max(1, scaled_slots - head_wait)
+                recommended_slots = max(0, scaled_slots)
+        elif selected_model_id:
+            headroom_score = 0.0
+            recommended_slots = 0
+
+        return {
+            "role": role,
+            "model_id": selected_model_id,
+            "provider": provider_name,
+            "is_cloud": is_cloud,
+            "context_limit": max(0, model_ctx_limit),
+            "effective_context_limit": max(0, effective_limit),
+            "unbounded": unbounded,
+            "safety_margin_ratio": round(margin, 4),
+            "reserved_output_tokens": max(0, effective_reserved),
+            "available_input_budget": max(0, usable_input_budget),
+            "requested_input_tokens": max(0, safe_requested_in),
+            "remaining_input_headroom": max(0, remaining_headroom),
+            "parallel_lanes": max(1, safe_lanes),
+            "per_lane_input_budget": max(0, per_lane_budget),
+            "headroom_score": round(min(1.0, max(0.0, headroom_score)), 4),
+            "recommended_concurrency_slots": max(0, recommended_slots),
+            "fits_budget": bool(fits_budget),
+        }
+
+    def get_fabric_telemetry(self) -> dict[str, Any]:
+        """Return a serverless, zero-daemon telemetry snapshot of ComputeFabric health & headroom."""
+        all_model_ids = (
+            self._config.get_all_model_ids()
+            if hasattr(self._config, "get_all_model_ids")
+            else list((self._config.config.get("models") or {}).keys())
+        )
+
+        local_configured = 0
+        local_available = 0
+        cloud_configured = 0
+        cloud_available = 0
+        cb_summary: dict[str, dict[str, Any]] = {}
+        rl_summary: dict[str, dict[str, Any]] = {}
+
+        total_estimated_slots = 0
+        available_estimated_slots = 0
+
+        for mid in all_model_ids:
+            mcfg = self._config.get_model_config(mid)
+            if not isinstance(mcfg, dict):
+                continue
+            prov_name = str(mcfg.get("provider", ""))
+            cloud = is_cloud_tier(
+                mcfg.get("hosting_tier"),
+                prov_name,
+                endpoint=mcfg.get("endpoint") or mcfg.get("mcp_endpoint"),
+            )
+            avail = self._is_model_runtime_available(mid)
+            if cloud:
+                cloud_configured += 1
+                if avail:
+                    cloud_available += 1
+            else:
+                local_configured += 1
+                if avail:
+                    local_available += 1
+
+            cb = self._circuit_breakers.get_or_create(mid)
+            cb_state, cb_failures = cb.peek_state()
+            rem_reset = _finite_nonneg_float(cb.remaining_reset_seconds(), default=0.0)
+            cb_summary[mid] = {
+                "state": cb_state,
+                "failure_count": _nonneg_int(cb_failures),
+                "remaining_reset_seconds": round(max(0.0, rem_reset), 3),
+                "available": bool(avail),
+            }
+
+            prov_key = self._resolve_vendor(mid, mcfg)
+            util = self._rate_limit_tracker.peek_utilization(
+                mid,
+                prov_key,
+                fallback_provider=prov_name,
+            )
+            hr_score = min(1.0, _finite_nonneg_float(getattr(util, "headroom_score", 1.0), default=1.0))
+            waiting = _nonneg_int(getattr(util, "requests_waiting", 0), default=0)
+            reset_s = _finite_nonneg_float(getattr(util, "reset_seconds", 0.0), default=0.0)
+            slot_util_raw = getattr(util, "slot_utilization", None)
+            slot_util = (
+                min(1.0, _finite_nonneg_float(slot_util_raw, default=0.0))
+                if slot_util_raw is not None
+                else None
+            )
+
+            model_total_slots = max(1, _nonneg_int((mcfg.get("parameters") or {}).get("parallel_slots", 1), default=1))
+            if not avail or util.state == RateState.EXHAUSTED or hr_score <= 0.0:
+                model_avail_slots = 0
+            elif slot_util is not None:
+                model_avail_slots = max(0, int(round(model_total_slots * (1.0 - slot_util))))
+            else:
+                model_avail_slots = max(0, int(math.ceil(model_total_slots * hr_score)))
+
+            total_estimated_slots += model_total_slots
+            available_estimated_slots += model_avail_slots
+
+            rl_summary[mid] = {
+                "provider": prov_key,
+                "state": str(getattr(util.state, "value", util.state)),
+                "headroom_score": round(max(0.0, hr_score), 4),
+                "requests_waiting": max(0, waiting),
+                "reset_seconds": round(max(0.0, reset_s), 3),
+                "slot_utilization": round(slot_util, 4) if slot_util is not None else None,
+                "available_slots": max(0, model_avail_slots),
+                "total_slots": max(0, model_total_slots),
+            }
+
+        has_local_analyzer = False
+        if hasattr(self._config, "is_analyzer_pipeline_enabled"):
+            try:
+                has_local_analyzer = bool(self._config.is_analyzer_pipeline_enabled())
+            except Exception:
+                has_local_analyzer = False
+
+        busy_slots = max(0, total_estimated_slots - available_estimated_slots)
+        return {
+            "serverless": True,
+            "routing_stack_mode": self._routing_stack.mode,
+            "local_models_configured": max(0, local_configured),
+            "local_models_available": max(0, local_available),
+            "cloud_models_configured": max(0, cloud_configured),
+            "cloud_models_available": max(0, cloud_available),
+            "slm_available": bool(local_available > 0 or has_local_analyzer),
+            "circuit_breakers": cb_summary,
+            "rate_limits": rl_summary,
+            "slots": {
+                "total_slots": max(0, total_estimated_slots),
+                "busy_slots": max(0, busy_slots),
+                "available_slots": max(0, available_estimated_slots),
+                "recommended_concurrency": max(0, available_estimated_slots),
+            },
+        }
 
     def set_routing_advisors(self, registry) -> None:
         """Set (or clear) the routing advisors registry."""
@@ -1024,9 +1487,9 @@ class ComputeFabric:
                     rc.project_id = m.get("project_id")
 
                 if result.get("augmented_prompt"):
-                    return result["augmented_prompt"], rc
+                    return self._bound_augmented_prompt(prompt, str(result["augmented_prompt"])), rc
             if isinstance(result, str) and result.strip():
-                return result, rc
+                return self._bound_augmented_prompt(prompt, result), rc
         except Exception as exc:
             logger.warning(
                 "AuraXLM prompt augmentation is enabled but the client failed to "
@@ -1036,6 +1499,29 @@ class ComputeFabric:
             )
             logger.debug("XLM augmentation error details", exc_info=True)
         return prompt, rc
+
+    def _bound_augmented_prompt(self, original_prompt: str, augmented_prompt: str) -> str:
+        """Bound XLM RAG augmentation overhead to ``xlm.max_augmentation_tokens`` (default 1024)."""
+        xlm_cfg = self._config.get_xlm_config() if hasattr(self._config, "get_xlm_config") else {}
+        max_aug_tokens = _nonneg_int(
+            xlm_cfg.get("max_augmentation_tokens", 1024) if isinstance(xlm_cfg, dict) else 1024,
+            default=1024,
+        )
+        if max_aug_tokens <= 0 or not augmented_prompt:
+            return augmented_prompt
+        orig_est = max(1, len(original_prompt) // 4)
+        aug_est = max(1, len(augmented_prompt) // 4)
+        added_tokens = max(0, aug_est - orig_est)
+        if added_tokens <= max_aug_tokens:
+            return augmented_prompt
+        if original_prompt and augmented_prompt.endswith(original_prompt):
+            prefix = augmented_prompt[: len(augmented_prompt) - len(original_prompt)]
+            bounded_prefix, _ = self._session_projector.elide_middle_out(prefix, max_aug_tokens)
+            return f"{bounded_prefix}{original_prompt}"
+        bounded_full, _ = self._session_projector.elide_middle_out(
+            augmented_prompt, orig_est + max_aug_tokens
+        )
+        return bounded_full
 
     def _record_feedback(self, role: str, model_id: str, success: bool,
                          elapsed: float, complexity_score: float | None = None,
@@ -1110,31 +1596,132 @@ class ComputeFabric:
     # Usage store recording
     # ------------------------------------------------------------------
 
-    def _record_usage(self, role: str, model_id: str, provider: str,
-                      success: bool, elapsed: float,
-                      input_tokens: int = 0, output_tokens: int = 0,
-                      intent: str = "",
-                      routing_context=None) -> None:  # RoutingContext | None
-        """Record a usage event to the UsageStore."""
+    def _record_usage(
+        self,
+        role: str,
+        model_id: str,
+        provider: str,
+        success: bool,
+        elapsed: float,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        intent: str = "",
+        routing_context: Any = None,
+        *,
+        cached_input_tokens: int = 0,
+        cache_creation_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        request_id: str = "",
+        fallback_hop: int = 0,
+        hard_routed: bool | None = None,
+        tokens_saved_compression: int = 0,
+    ) -> None:
+        """Record a usage event to the UsageStore with full cache, hop, compression, and cost fields."""
         if self._usage_store is None:
             return
-        from aurarouter.savings.pricing import is_cloud_tier
         model_cfg = self._config.get_model_config(model_id)
         hosting_tier = model_cfg.get("hosting_tier") if model_cfg else None
-        is_cloud = is_cloud_tier(hosting_tier, provider, endpoint=(model_cfg.get("endpoint") or model_cfg.get("mcp_endpoint")) if isinstance(model_cfg, dict) else None)
+        is_cloud = is_cloud_tier(
+            hosting_tier,
+            provider,
+            endpoint=(model_cfg.get("endpoint") or model_cfg.get("mcp_endpoint"))
+            if isinstance(model_cfg, dict)
+            else None,
+        )
+
+        safe_in = _nonneg_int(input_tokens)
+        safe_out = _nonneg_int(output_tokens)
+        safe_cached = min(safe_in, _nonneg_int(cached_input_tokens))
+        safe_cache_create = _nonneg_int(cache_creation_tokens)
+        safe_reasoning = _nonneg_int(reasoning_tokens)
+        safe_hop = _nonneg_int(fallback_hop)
+        safe_saved = _nonneg_int(tokens_saved_compression)
+        safe_elapsed = _finite_nonneg_float(elapsed)
+        resolved_hard_routed = (
+            bool(hard_routed)
+            if hard_routed is not None
+            else bool(getattr(routing_context, "hard_routed", False))
+        )
+
+        actual_cost_usd = 0.0
+        if is_cloud and (safe_in > 0 or safe_out > 0 or safe_cache_create > 0 or safe_reasoning > 0):
+            try:
+                canonical_vendor = self._resolve_vendor(model_id, model_cfg)
+                lookup_name = (
+                    str(model_cfg.get("model_name") or model_id)
+                    if isinstance(model_cfg, dict)
+                    else model_id
+                )
+                if self._cost_engine is not None and hasattr(self._cost_engine, "calculate_cost"):
+                    raw_cost = self._cost_engine.calculate_cost(
+                        safe_in,
+                        safe_out,
+                        lookup_name,
+                        canonical_vendor,
+                        cached_input_tokens=safe_cached,
+                        cache_creation_tokens=safe_cache_create,
+                        reasoning_tokens=safe_reasoning,
+                    )
+                else:
+                    pricing = self._pricing_catalog.get_price(model_id, canonical_vendor)
+                    if pricing.input_per_million == 0.0 and pricing.output_per_million == 0.0 and lookup_name != model_id:
+                        pricing = self._pricing_catalog.get_price(lookup_name, canonical_vendor)
+                    uncached_in = max(0, safe_in - safe_cached - safe_cache_create)
+                    cache_rate = (
+                        pricing.cache_read_per_million
+                        if pricing.cache_read_per_million is not None
+                        else pricing.input_per_million
+                    )
+                    write_rate = (
+                        pricing.cache_write_per_million
+                        if pricing.cache_write_per_million is not None
+                        else pricing.input_per_million
+                    )
+                    raw_cost = (
+                        (uncached_in * pricing.input_per_million)
+                        + (safe_cached * cache_rate)
+                        + (safe_cache_create * write_rate)
+                        + (safe_out * pricing.output_per_million)
+                    ) / 1_000_000.0
+                if (
+                    isinstance(raw_cost, (int, float))
+                    and not isinstance(raw_cost, bool)
+                    and math.isfinite(raw_cost)
+                ):
+                    actual_cost_usd = round(max(0.0, float(raw_cost)), 8)
+            except Exception:
+                actual_cost_usd = 0.0
+
         record = UsageRecord(
             timestamp=datetime.now(timezone.utc).isoformat(),
             model_id=model_id,
             provider=provider,
             role=role,
             intent=intent,
-            input_tokens=input_tokens,
-            output_tokens=output_tokens,
-            elapsed_s=elapsed,
+            input_tokens=safe_in,
+            output_tokens=safe_out,
+            elapsed_s=safe_elapsed,
             success=success,
             is_cloud=is_cloud,
+            cached_input_tokens=safe_cached,
+            cache_creation_tokens=safe_cache_create,
+            reasoning_tokens=safe_reasoning,
+            request_id=str(request_id or ""),
+            fallback_hop=safe_hop,
+            hard_routed=resolved_hard_routed,
+            tokens_saved_compression=safe_saved,
+            actual_cost_usd=actual_cost_usd,
         )
-        self._usage_store.record(record, routing_context=routing_context)
+        savings_cfg = (getattr(self._config, "config", None) or {}).get("savings")
+        use_async = bool(
+            isinstance(savings_cfg, dict)
+            and savings_cfg.get("async_usage_writes", False)
+            and callable(getattr(self._usage_store, "record_async", None))
+        )
+        if use_async:
+            self._usage_store.record_async(record, routing_context=routing_context)
+        else:
+            self._usage_store.record(record, routing_context=routing_context)
 
     # ------------------------------------------------------------------
     # Callback helper
@@ -1167,6 +1754,38 @@ class ComputeFabric:
         except TypeError:
             return self._budget_manager.check_budget(provider_name)
 
+    def _should_retry_local_warmup(
+        self,
+        exc: BaseException,
+        *,
+        is_cloud: bool,
+        retry_idx: int,
+        max_retries: int,
+    ) -> bool:
+        """Return True when a local model raises a transient warmup/loading error worth 1 quick retry."""
+        if is_cloud or max_retries <= 0 or retry_idx >= max_retries:
+            return False
+        if isinstance(exc, (RateLimitExceededError, ContextLengthExceededError, httpx.TimeoutException, TimeoutError)):
+            return False
+        if isinstance(exc, ProviderTransientError):
+            return exc.status_code in (None, 502, 503, 504)
+        if isinstance(exc, httpx.HTTPStatusError):
+            resp = getattr(exc, "response", None)
+            return getattr(resp, "status_code", None) in (502, 503, 504)
+        if isinstance(exc, (ConnectionRefusedError, httpx.ConnectError, httpx.RemoteProtocolError)):
+            return True
+        msg = str(exc).lower()
+        return any(
+            marker in msg
+            for marker in (
+                "loading model",
+                "model is loading",
+                "warming up",
+                "server is loading",
+                "503 service unavailable",
+            )
+        )
+
     def _handle_attempt_outcome(
         self,
         *,
@@ -1185,6 +1804,13 @@ class ComputeFabric:
         success: bool = False,
         actual_input_tokens: int = 0,
         actual_output_tokens: int = 0,
+        cached_input_tokens: int = 0,
+        cache_creation_tokens: int = 0,
+        reasoning_tokens: int = 0,
+        request_id: str = "",
+        fallback_hop: int = 0,
+        tokens_saved_compression: int = 0,
+        bandit_success: bool | None = None,
         snapshot: Any = None,
         ttft_s: float | None = None,
         exc: BaseException | None = None,
@@ -1239,7 +1865,7 @@ class ComputeFabric:
             self._record_feedback(
                 role,
                 model_id,
-                True,
+                True if bandit_success is None else bool(bandit_success),
                 elapsed,
                 complexity_score=complexity_val,
                 input_tokens=actual_input_tokens,
@@ -1255,6 +1881,12 @@ class ComputeFabric:
                 actual_output_tokens,
                 intent=str(intent),
                 routing_context=routing_context,
+                cached_input_tokens=cached_input_tokens,
+                cache_creation_tokens=cache_creation_tokens,
+                reasoning_tokens=reasoning_tokens,
+                request_id=request_id,
+                fallback_hop=fallback_hop,
+                tokens_saved_compression=tokens_saved_compression,
             )
             return "ok", ""
 
@@ -1285,6 +1917,9 @@ class ComputeFabric:
                 elapsed,
                 intent=str(intent),
                 routing_context=routing_context,
+                request_id=request_id,
+                fallback_hop=fallback_hop,
+                tokens_saved_compression=tokens_saved_compression,
             )
             return "429_rate_limit", err_msg
 
@@ -1313,12 +1948,17 @@ class ComputeFabric:
                 elapsed,
                 intent=str(intent),
                 routing_context=routing_context,
+                request_id=request_id,
+                fallback_hop=fallback_hop,
+                tokens_saved_compression=tokens_saved_compression,
             )
             return "context_length_exceeded", err_msg
 
         cb_prev, _ = cb.peek_state()
         self._rate_limit_tracker.abort(lease)
         cb.record_failure()
+        if cb.peek_state()[0] == "open" and self._cooldown_store is not None:
+            self._cooldown_store.persist_circuit_breakers(self._circuit_breakers)
         cb_after, _ = cb.peek_state()
         err_msg = f"{model_id} failed: {exc}"
         logger.warning(err_msg)
@@ -1345,6 +1985,9 @@ class ComputeFabric:
             elapsed,
             intent=str(intent),
             routing_context=routing_context,
+            request_id=request_id,
+            fallback_hop=fallback_hop,
+            tokens_saved_compression=tokens_saved_compression,
         )
         return "provider_error", err_msg
 
@@ -1424,6 +2067,15 @@ class ComputeFabric:
     # execute (main entry point)
     # ------------------------------------------------------------------
 
+    def _sleep_for_warmup(self, backoff_s: float, retry_start: float) -> None:
+        """Sleep for bounded local warmup backoff while respecting remaining retry budget."""
+        delay = min(15.0, max(0.0, _finite_nonneg_float(backoff_s, default=1.5)))
+        if self._retry_budget_seconds > 0:
+            remaining = max(0.0, self._retry_budget_seconds - max(0.0, time.monotonic() - retry_start))
+            delay = min(delay, remaining * 0.5)
+        if delay > 0.0:
+            time.sleep(delay)
+
     def execute(
         self,
         role: str,
@@ -1436,6 +2088,8 @@ class ComputeFabric:
         routing_context=None,  # RoutingContext | None — TG4, avoided circular import
         return_tokens: bool = False,
         images: Any = None,
+        *,
+        lane_context: dict[str, Any] | None = None,
     ) -> Optional[GenerateResult]:
         """Execute a prompt through the role's model chain.
 
@@ -1444,6 +2098,16 @@ class ComputeFabric:
         with an ERROR message.
         """
         opts = options or {}
+        effective_lane = (
+            lane_context
+            if isinstance(lane_context, dict)
+            else (opts.get("lane_context") if isinstance(opts.get("lane_context"), dict) else None)
+        )
+        request_id = str(
+            opts.get("request_id")
+            or (effective_lane.get("request_id") if isinstance(effective_lane, dict) else "")
+            or uuid.uuid4().hex[:16]
+        )
         raw_images = images if images is not None else opts.get("images")
         norm_images = normalize_images(raw_images)
         # Intent-aware schema enforcement (TG6) + Vision schemas
@@ -1487,15 +2151,26 @@ class ComputeFabric:
             strategy = "routing_stack_v2"
 
         # Trace intent_classification
-        session_id = opts.get("session_id", getattr(routing_context, "session_id", None))
+        session_id = opts.get(
+            "session_id",
+            getattr(
+                routing_context,
+                "session_id",
+                effective_lane.get("session_id") if isinstance(effective_lane, dict) else None,
+            ),
+        )
         if session_id:
-            self._trace_logger.log_stage(session_id, "intent_classification", {
+            trace_payload: dict[str, Any] = {
                 "role": role,
                 "intent": intent,
                 "actionable": actionable,
                 "chain": chain,
                 "strategy": strategy,
-            })
+                "request_id": request_id,
+            }
+            if effective_lane is not None:
+                trace_payload["lane_context"] = dict(effective_lane)
+            self._trace_logger.log_stage(session_id, "intent_classification", trace_payload)
 
         # Consult routing advisors for potential chain reordering
         chain = self.consult_routing_advisors(role, chain, intent=intent)
@@ -1540,6 +2215,8 @@ class ComputeFabric:
                 routing_context.sources.extend(rc.sources)
             routing_context.author_id = routing_context.author_id or rc.author_id
             routing_context.project_id = routing_context.project_id or rc.project_id
+
+        clean_lane_ctx = _attach_lane_context(routing_context, effective_lane)
 
         # Calculate allowed MCPs based on effective_categories
         if hasattr(routing_context, 'allowed_mcps'):
@@ -1630,11 +2307,52 @@ class ComputeFabric:
             stream_fallback_reason = "Anonymization pipeline does not support streaming"
             on_token = None
 
-        # v2.1: Two-Stage RoutingPolicyStack evaluation (shadow or active)
-        raw_cplx = opts.get("complexity_score", getattr(routing_context, "complexity_score", 5))
+        # v2.1 / v2.2: Pre-dispatch context budget & RoutingPolicyStack evaluation
+        budget_cfg = self._get_budget_cfg()
+        scorer_cfg = self._get_scorer_cfg()
+        resilience_cfg = self._get_resilience_cfg()
+        warmup_max_retries = _nonneg_int(resilience_cfg.get("local_warmup_retry_count", 1), default=1)
+        warmup_backoff_s = _finite_nonneg_float(resilience_cfg.get("local_warmup_backoff_s", 1.5), default=1.5)
+        scorer_enabled = bool(scorer_cfg.get("enabled", True)) and not bool(opts.get("disable_scorer", False))
+        strict_scorer = bool(opts.get("strict_scorer", False))
+        max_micro_repairs = _nonneg_int(scorer_cfg.get("max_local_micro_repairs", 1), default=1)
+
+        system_prefix = str(opts.get("system_prefix", "") or "")
+        raw_focus = opts.get("focus_symbols")
+        focus_symbols = (
+            {str(s) for s in raw_focus if s}
+            if isinstance(raw_focus, (list, tuple, set, frozenset))
+            else None
+        )
+        static_prefix_chars = opts.get("static_prefix_chars")
+        if opts.get("cacheable_prefix_ratio") is not None:
+            pre_cache_ratio = min(1.0, _finite_nonneg_float(opts.get("cacheable_prefix_ratio"), default=0.0))
+        elif static_prefix_chars is not None or system_prefix:
+            st_chars = _nonneg_int(static_prefix_chars, default=len(system_prefix))
+            pre_cache_ratio = min(
+                1.0,
+                max(0.0, float(st_chars) / max(1.0, float(len(effective_prompt)))),
+            )
+        else:
+            pre_cache_ratio = 0.0
+
+        prompt_cache_key = opts.get("prompt_cache_key")
+        if not prompt_cache_key and system_prefix and len(system_prefix) >= 256:
+            prefix_digest = hashlib.sha256(system_prefix.encode("utf-8", errors="replace")).hexdigest()[:16]
+            prompt_cache_key = f"ar:{role}:{prefix_digest}"
+
+        raw_cplx = opts.get(
+            "complexity_score",
+            getattr(
+                routing_context,
+                "complexity_score",
+                (effective_lane.get("complexity_score", 5) if isinstance(effective_lane, dict) else 5),
+            ),
+        )
         complexity_val = int(raw_cplx) if isinstance(raw_cplx, (int, float)) else 5
-        est_input_tokens = max(1, len(effective_prompt) // 4) + sum(img.estimate_tokens() for img in norm_images)
-        est_output_tokens = int(opts.get("max_tokens", 512))
+        img_tokens_total = sum(img.estimate_tokens() for img in norm_images)
+        est_input_tokens = max(1, len(effective_prompt) // 4) + img_tokens_total
+        est_output_tokens = int(opts.get("max_tokens", 0))
         req_caps_set = set(opts.get("required_capabilities", ()))
         if norm_images or intent in ("VISION_OCR", "VISION_EXTRACTION"):
             req_caps_set.add("vision")
@@ -1646,6 +2364,7 @@ class ComputeFabric:
             complexity_score=complexity_val,
             estimated_input_tokens=est_input_tokens,
             estimated_output_tokens=est_output_tokens,
+            cacheable_prefix_ratio=pre_cache_ratio,
             required_capabilities=req_caps,
             effective_data_categories=frozenset(effective_categories),
             sovereignty_verdict_open=sovereignty_verdict_open,
@@ -1654,7 +2373,12 @@ class ComputeFabric:
             last_routed_at=opts.get("last_routed_at"),
             bypass_sovereignty=bool(bypass_anonymization),
             failover_projection_enabled=False,
-            deterministic=bool(opts.get("deterministic", False)),
+            deterministic=bool(
+                opts.get(
+                    "deterministic",
+                    effective_lane.get("deterministic", False) if isinstance(effective_lane, dict) else False,
+                )
+            ),
             deterministic_seed=opts.get("deterministic_seed"),
             max_vram_gb=float(opts["max_vram_gb"]) if opts.get("max_vram_gb") is not None else None,
             quant=str(opts.get("quant", "q4_k_m")),
@@ -1671,6 +2395,8 @@ class ComputeFabric:
 
         errors: list[str] = []
         budget_skipped: list[str] = []
+        best_unverified_result: GenerateResult | None = None
+        best_unverified_score: float = -1.0
         # TG6: Retry budget tracking
         _retry_start = time.monotonic()
         _models_tried = 0
@@ -1678,15 +2404,16 @@ class ComputeFabric:
         # RT1: Track models skipped solely due to open circuit breakers
         _circuit_only_skips: list[str] = []
         _any_generate_attempted = False
+        lease_est_output = est_output_tokens if est_output_tokens > 0 else 512
 
-        for model_id in chain:
+        for cand_idx, model_id in enumerate(chain):
             model_cfg = self._config.get_model_config(model_id)
             if not model_cfg:
                 continue
 
             # TG6: Enforce retry budget — abort chain if time budget exceeded
             if self._retry_budget_seconds > 0 and _models_tried > 0:
-                _elapsed_so_far = time.monotonic() - _retry_start
+                _elapsed_so_far = max(0.0, time.monotonic() - _retry_start)
                 if _elapsed_so_far >= self._retry_budget_seconds:
                     logger.warning(
                         "Retry budget exhausted after %.1fs, %d/%d providers attempted",
@@ -1697,6 +2424,11 @@ class ComputeFabric:
 
             provider_name = model_cfg.get("provider", "")
             hosting_tier = model_cfg.get("hosting_tier")
+            cand_is_cloud = is_cloud_tier(
+                hosting_tier,
+                provider_name,
+                endpoint=model_cfg.get("endpoint") or model_cfg.get("mcp_endpoint"),
+            )
 
             # T7.1: Circuit breaker — skip providers with open circuits
             cb = self._circuit_breakers.get_or_create(model_id)
@@ -1710,14 +2442,12 @@ class ComputeFabric:
             logger.info(f"[{role.upper()}] Routing to: {model_id} ({provider_name})")
 
             # Budget check for cloud models
-            if self._budget_manager is not None:
-                from aurarouter.savings.pricing import is_cloud_tier
-                if is_cloud_tier(hosting_tier, provider_name, endpoint=model_cfg.get("endpoint") or model_cfg.get("mcp_endpoint")):
-                    status = self._check_model_budget(provider_name, hosting_tier, model_cfg)
-                    if not status.allowed:
-                        budget_skipped.append(model_id)
-                        self._fire_callback(on_model_tried, role, model_id, False, 0.0)
-                        continue
+            if self._budget_manager is not None and cand_is_cloud:
+                status = self._check_model_budget(provider_name, hosting_tier, model_cfg)
+                if not status.allowed:
+                    budget_skipped.append(model_id)
+                    self._fire_callback(on_model_tried, role, model_id, False, 0.0)
+                    continue
 
             # Privacy audit for cloud-bound prompts (legacy recording)
             if head_event and head_event.matches:
@@ -1739,14 +2469,46 @@ class ComputeFabric:
             if provider is None:
                 continue
 
+            budgeted = self._budgeter.enforce_prompt_budget(
+                effective_prompt,
+                system_prefix=system_prefix,
+                model_cfg=model_cfg,
+                budget_cfg=budget_cfg,
+                is_cloud=cand_is_cloud,
+                focus_symbols=focus_symbols,
+                model_id=model_id,
+                static_prefix_chars=_nonneg_int(static_prefix_chars)
+                if static_prefix_chars is not None
+                else None,
+            )
+            candidate_prompt = budgeted.prompt
+            cand_est_input = max(1, budgeted.final_tokens) + img_tokens_total
+            cand_tokens_saved = _nonneg_int(budgeted.tokens_saved_compression) + _nonneg_int(
+                budgeted.tokens_saved_elision
+            )
+            if (budgeted.was_compressed or budgeted.was_elided) and isinstance(session_id, str) and session_id:
+                self._trace_logger.log_stage(
+                    session_id,
+                    "pre_dispatch_budget",
+                    {
+                        "model_id": model_id,
+                        "raw_tokens": budgeted.raw_tokens,
+                        "final_tokens": budgeted.final_tokens,
+                        "tokens_saved_compression": budgeted.tokens_saved_compression,
+                        "tokens_saved_elision": budgeted.tokens_saved_elision,
+                        "was_compressed": budgeted.was_compressed,
+                        "was_elided": budgeted.was_elided,
+                    },
+                )
+
             _any_generate_attempted = True
             prov_key = self._resolve_vendor(model_id, model_cfg)
             cb_prev_state, _ = cb.peek_state()
             lease = self._rate_limit_tracker.reserve(
                 model_id,
                 prov_key,
-                est_input_tokens=est_input_tokens,
-                est_output_tokens=est_output_tokens,
+                est_input_tokens=cand_est_input,
+                est_output_tokens=lease_est_output,
             )
             util = self._rate_limit_tracker.peek_utilization(
                 model_id, prov_key, fallback_provider=provider_name
@@ -1756,7 +2518,7 @@ class ComputeFabric:
                 provider=prov_key,
                 routing_mode=self._routing_stack.mode,
                 headroom_score=util.headroom_score,
-                projection_applied=False,
+                projection_applied=bool(budgeted.was_compressed or budgeted.was_elided),
             )
 
             start = time.monotonic()
@@ -1769,58 +2531,272 @@ class ComputeFabric:
                 prep_images = self._prepare_images_for_model(norm_images, model_cfg, bool(bypass_anonymization))
                 if prep_images:
                     gen_kwargs["images"] = prep_images
+                target_gen_fn = provider.generate_stream_sync if on_token else provider.generate_with_usage
+                if prompt_cache_key and _provider_accepts_kwarg(target_gen_fn, "prompt_cache_key"):
+                    gen_kwargs["prompt_cache_key"] = str(prompt_cache_key)
 
-                if on_token:
-                    stream_cfg = self._get_stream_cfg()
-                    if util.state == RateState.NEARING_SATURATION or cb_prev_state == "half_open":
-                        ttft_deadline = float(stream_cfg.get("saturated_ttft_timeout_seconds", 5.0))
-                    else:
-                        ttft_deadline = float(stream_cfg.get("ttft_timeout_seconds", 15.0))
-                    text, sync_ttft_s, stream_meta, _ = _stream_sync_with_ttft_deadline(
-                        provider,
-                        effective_prompt,
-                        gen_kwargs,
-                        on_token,
-                        ttft_deadline,
-                    )
-                    result = GenerateResult(
-                        text=text,
-                        input_tokens=(
-                            stream_meta.input_tokens
-                            if stream_meta is not None and stream_meta.input_tokens > 0
-                            else est_input_tokens
-                        ),
-                        output_tokens=(
-                            stream_meta.output_tokens
-                            if stream_meta is not None and stream_meta.output_tokens > 0
-                            else (max(1, len(text) // 4) if text else 0)
-                        ),
-                        model_id=stream_meta.model_id if stream_meta is not None else "",
-                        context_limit=stream_meta.context_limit if stream_meta is not None else 0,
-                        rate_limit=stream_meta.rate_limit if stream_meta is not None else None,
-                        ttft_s=sync_ttft_s,
-                    )
-                else:
-                    result = provider.generate_with_usage(effective_prompt, **gen_kwargs)
+                warmup_idx = 0
+                while True:
+                    try:
+                        if on_token:
+                            stream_cfg = self._get_stream_cfg()
+                            if util.state == RateState.NEARING_SATURATION or cb_prev_state == "half_open":
+                                ttft_deadline = float(stream_cfg.get("saturated_ttft_timeout_seconds", 5.0))
+                            else:
+                                ttft_deadline = float(stream_cfg.get("ttft_timeout_seconds", 15.0))
+                            text, sync_ttft_s, stream_meta, _ = _stream_sync_with_ttft_deadline(
+                                provider,
+                                candidate_prompt,
+                                gen_kwargs,
+                                on_token,
+                                ttft_deadline,
+                            )
+                            result = GenerateResult(
+                                text=text,
+                                input_tokens=(
+                                    stream_meta.input_tokens
+                                    if stream_meta is not None and stream_meta.input_tokens > 0
+                                    else cand_est_input
+                                ),
+                                output_tokens=(
+                                    stream_meta.output_tokens
+                                    if stream_meta is not None and stream_meta.output_tokens > 0
+                                    else (max(1, len(text) // 4) if text else 0)
+                                ),
+                                model_id=stream_meta.model_id if stream_meta is not None else "",
+                                context_limit=stream_meta.context_limit if stream_meta is not None else 0,
+                                rate_limit=stream_meta.rate_limit if stream_meta is not None else None,
+                                ttft_s=sync_ttft_s,
+                                cached_input_tokens=_nonneg_int(
+                                    getattr(stream_meta, "cached_input_tokens", 0)
+                                ),
+                                cache_creation_tokens=_nonneg_int(
+                                    getattr(stream_meta, "cache_creation_tokens", 0)
+                                ),
+                                reasoning_tokens=_nonneg_int(
+                                    getattr(stream_meta, "reasoning_tokens", 0)
+                                ),
+                            )
+                        else:
+                            result = provider.generate_with_usage(candidate_prompt, **gen_kwargs)
+                        break
+                    except _SyncStreamFailure as sf_warmup:
+                        if not sf_warmup.tokens_emitted and self._should_retry_local_warmup(
+                            sf_warmup.cause,
+                            is_cloud=cand_is_cloud,
+                            retry_idx=warmup_idx,
+                            max_retries=warmup_max_retries,
+                        ):
+                            warmup_idx += 1
+                            logger.info(
+                                "[%s] Local warmup retry %d/%d for %s after %s",
+                                role.upper(),
+                                warmup_idx,
+                                warmup_max_retries,
+                                model_id,
+                                sf_warmup.cause,
+                            )
+                            self._sleep_for_warmup(warmup_backoff_s, _retry_start)
+                            continue
+                        raise
+                    except _SyncStreamCallbackError:
+                        raise
+                    except Exception as warmup_exc:
+                        if self._should_retry_local_warmup(
+                            warmup_exc,
+                            is_cloud=cand_is_cloud,
+                            retry_idx=warmup_idx,
+                            max_retries=warmup_max_retries,
+                        ):
+                            warmup_idx += 1
+                            logger.info(
+                                "[%s] Local warmup retry %d/%d for %s after %s",
+                                role.upper(),
+                                warmup_idx,
+                                warmup_max_retries,
+                                model_id,
+                                warmup_exc,
+                            )
+                            self._sleep_for_warmup(warmup_backoff_s, _retry_start)
+                            continue
+                        raise
 
                 # Deanonymize
-                if mapping and self._anonymization_pipeline:
+                if mapping and self._anonymization_pipeline and result and result.text:
                     result.text = self._anonymization_pipeline.deanonymize(result.text, mapping)
                     if getattr(result, "metadata", None) is None:
                         result.metadata = {}
                     result.metadata["anonymized"] = True
 
-                if stream_fallback_reason:
+                if stream_fallback_reason and result is not None:
                     if getattr(result, "metadata", None) is None:
                         result.metadata = {}
                     result.metadata["stream_fallback_reason"] = stream_fallback_reason
 
-                elapsed = time.monotonic() - start
+                if clean_lane_ctx is not None and result is not None:
+                    if getattr(result, "metadata", None) is None:
+                        result.metadata = {}
+                    result.metadata["lane_context"] = dict(clean_lane_ctx)
+
+                elapsed = max(0.0, time.monotonic() - start)
 
                 if result and result.text and result.text.strip():
                     result.model_id = result.model_id or model_id
                     result.provider = result.provider or provider_name
                     result.routing_context = routing_context  # TG4
+
+                    bandit_ok = True
+                    if scorer_enabled and not on_token:
+                        verdict = self._scorer.evaluate(
+                            result.text,
+                            intent=str(intent),
+                            json_mode=json_mode,
+                            response_schema=response_schema,
+                            language=str(opts.get("language", "python")),
+                            expect_diff=bool(opts.get("expect_diff", False)),
+                        )
+                        if (
+                            not verdict.passed
+                            and not cand_is_cloud
+                            and verdict.repairable_locally
+                            and max_micro_repairs > 0
+                        ):
+                            for rep_idx in range(max_micro_repairs):
+                                if (
+                                    self._retry_budget_seconds > 0
+                                    and max(0.0, time.monotonic() - _retry_start) >= self._retry_budget_seconds
+                                ):
+                                    break
+                                repair_prompt = self._scorer.build_micro_repair_prompt(
+                                    result.text,
+                                    verdict,
+                                    response_schema=response_schema,
+                                )
+                                repair_res = provider.generate_with_usage(repair_prompt, **gen_kwargs)
+                                if not repair_res or not repair_res.text or not repair_res.text.strip():
+                                    break
+                                rep_text = repair_res.text
+                                if mapping and self._anonymization_pipeline:
+                                    rep_text = self._anonymization_pipeline.deanonymize(rep_text, mapping)
+                                result.text = rep_text
+                                result.input_tokens = _nonneg_int(result.input_tokens) + _nonneg_int(
+                                    repair_res.input_tokens
+                                )
+                                result.output_tokens = _nonneg_int(result.output_tokens) + _nonneg_int(
+                                    repair_res.output_tokens
+                                )
+                                result.cached_input_tokens = _nonneg_int(
+                                    getattr(result, "cached_input_tokens", 0)
+                                ) + _nonneg_int(getattr(repair_res, "cached_input_tokens", 0))
+                                result.cache_creation_tokens = _nonneg_int(
+                                    getattr(result, "cache_creation_tokens", 0)
+                                ) + _nonneg_int(getattr(repair_res, "cache_creation_tokens", 0))
+                                result.reasoning_tokens = _nonneg_int(
+                                    getattr(result, "reasoning_tokens", 0)
+                                ) + _nonneg_int(getattr(repair_res, "reasoning_tokens", 0))
+                                verdict = self._scorer.evaluate(
+                                    result.text,
+                                    intent=str(intent),
+                                    json_mode=json_mode,
+                                    response_schema=response_schema,
+                                    language=str(opts.get("language", "python")),
+                                    expect_diff=bool(opts.get("expect_diff", False)),
+                                )
+                                if getattr(result, "metadata", None) is None:
+                                    result.metadata = {}
+                                result.metadata["scorer_micro_repairs"] = rep_idx + 1
+                                if verdict.passed:
+                                    result.metadata["scorer_repaired"] = True
+                                    break
+                            elapsed = max(0.0, time.monotonic() - start)
+
+                        if getattr(result, "metadata", None) is None:
+                            result.metadata = {}
+                        result.metadata["scorer_passed"] = verdict.passed
+                        result.metadata["scorer_score"] = verdict.score
+
+                        if not verdict.passed:
+                            result.metadata["scorer_failure_kind"] = verdict.failure_kind
+                            bandit_ok = False
+                            has_more_candidates = cand_idx < (len(chain) - 1)
+                            if isinstance(session_id, str) and session_id:
+                                self._trace_logger.log_stage(
+                                    session_id,
+                                    "scorer_rejected",
+                                    {
+                                        "model_id": model_id,
+                                        "failure_kind": verdict.failure_kind,
+                                        "score": verdict.score,
+                                        "diagnostic": verdict.diagnostic,
+                                        "escalating": bool(has_more_candidates or strict_scorer),
+                                    },
+                                )
+                            if has_more_candidates or strict_scorer:
+                                # Quality failure: settle token lease & penalize bandit WITHOUT tripping CircuitBreaker
+                                self._rate_limit_tracker.settle(
+                                    lease,
+                                    actual_input_tokens=result.input_tokens or cand_est_input,
+                                    actual_output_tokens=result.output_tokens or 0,
+                                    snapshot=getattr(result, "rate_limit", None),
+                                    ttft_s=getattr(result, "ttft_s", None),
+                                )
+                                self._fire_callback(
+                                    on_model_tried,
+                                    role,
+                                    model_id,
+                                    False,
+                                    elapsed,
+                                    result.input_tokens,
+                                    result.output_tokens,
+                                )
+                                self._report_usage(
+                                    role,
+                                    model_id,
+                                    False,
+                                    elapsed,
+                                    result.input_tokens,
+                                    result.output_tokens,
+                                )
+                                self._record_feedback(
+                                    role,
+                                    model_id,
+                                    False,
+                                    elapsed,
+                                    complexity_score=complexity_val,
+                                    input_tokens=result.input_tokens,
+                                    output_tokens=result.output_tokens,
+                                )
+                                self._record_usage(
+                                    role,
+                                    model_id,
+                                    provider_name,
+                                    False,
+                                    elapsed,
+                                    result.input_tokens,
+                                    result.output_tokens,
+                                    intent=str(intent),
+                                    routing_context=routing_context,
+                                    cached_input_tokens=_nonneg_int(
+                                        getattr(result, "cached_input_tokens", 0)
+                                    ),
+                                    cache_creation_tokens=_nonneg_int(
+                                        getattr(result, "cache_creation_tokens", 0)
+                                    ),
+                                    reasoning_tokens=_nonneg_int(
+                                        getattr(result, "reasoning_tokens", 0)
+                                    ),
+                                    request_id=request_id,
+                                    fallback_hop=cand_idx,
+                                    tokens_saved_compression=cand_tokens_saved,
+                                )
+                                errors.append(
+                                    f"{model_id}: quality gate failed ({verdict.failure_kind}: {verdict.diagnostic})"
+                                )
+                                if not strict_scorer and verdict.score > best_unverified_score:
+                                    best_unverified_score = verdict.score
+                                    best_unverified_result = result
+                                continue
+
                     logger.info(f"[{role.upper()}] Success from {model_id}.")
                     self._handle_attempt_outcome(
                         role=role,
@@ -1829,7 +2805,7 @@ class ComputeFabric:
                         cb=cb,
                         lease=lease,
                         elapsed=elapsed,
-                        est_input_tokens=est_input_tokens,
+                        est_input_tokens=cand_est_input,
                         complexity_val=complexity_val,
                         intent=str(intent),
                         session_id=session_id if isinstance(session_id, str) else None,
@@ -1838,6 +2814,13 @@ class ComputeFabric:
                         success=True,
                         actual_input_tokens=result.input_tokens,
                         actual_output_tokens=result.output_tokens,
+                        cached_input_tokens=_nonneg_int(getattr(result, "cached_input_tokens", 0)),
+                        cache_creation_tokens=_nonneg_int(getattr(result, "cache_creation_tokens", 0)),
+                        reasoning_tokens=_nonneg_int(getattr(result, "reasoning_tokens", 0)),
+                        request_id=request_id,
+                        fallback_hop=cand_idx,
+                        tokens_saved_compression=cand_tokens_saved,
+                        bandit_success=bandit_ok,
                         snapshot=getattr(result, "rate_limit", None),
                         ttft_s=getattr(result, "ttft_s", None),
                     )
@@ -1846,11 +2829,11 @@ class ComputeFabric:
                     raise ValueError("Response was empty or invalid.")
 
             except _SyncStreamCallbackError as cb_err:
-                elapsed = time.monotonic() - start
+                elapsed = max(0.0, time.monotonic() - start)
                 self._rate_limit_tracker.abort(lease)
                 raise cb_err.cause from None
             except _SyncStreamFailure as sf_err:
-                elapsed = time.monotonic() - start
+                elapsed = max(0.0, time.monotonic() - start)
                 _, err_msg = self._handle_attempt_outcome(
                     role=role,
                     model_id=model_id,
@@ -1858,13 +2841,16 @@ class ComputeFabric:
                     cb=cb,
                     lease=lease,
                     elapsed=elapsed,
-                    est_input_tokens=est_input_tokens,
+                    est_input_tokens=cand_est_input,
                     complexity_val=complexity_val,
                     intent=str(intent),
                     session_id=session_id if isinstance(session_id, str) else None,
                     routing_context=routing_context,
                     on_model_tried=on_model_tried,
                     success=False,
+                    request_id=request_id,
+                    fallback_hop=cand_idx,
+                    tokens_saved_compression=cand_tokens_saved,
                     exc=sf_err.cause,
                 )
                 errors.append(err_msg)
@@ -1873,7 +2859,7 @@ class ComputeFabric:
                     raise sf_err.cause from None
                 continue
             except Exception as e:
-                elapsed = time.monotonic() - start
+                elapsed = max(0.0, time.monotonic() - start)
                 _, err_msg = self._handle_attempt_outcome(
                     role=role,
                     model_id=model_id,
@@ -1881,13 +2867,16 @@ class ComputeFabric:
                     cb=cb,
                     lease=lease,
                     elapsed=elapsed,
-                    est_input_tokens=est_input_tokens,
+                    est_input_tokens=cand_est_input,
                     complexity_val=complexity_val,
                     intent=str(intent),
                     session_id=session_id if isinstance(session_id, str) else None,
                     routing_context=routing_context,
                     on_model_tried=on_model_tried,
                     success=False,
+                    request_id=request_id,
+                    fallback_hop=cand_idx,
+                    tokens_saved_compression=cand_tokens_saved,
                     exc=e,
                 )
                 errors.append(err_msg)
@@ -1915,40 +2904,56 @@ class ComputeFabric:
                     probe_prov_name = probe_model_cfg.get("provider", "")
                     probe_tier = probe_model_cfg.get("hosting_tier")
                     probe_allowed = True
-                    if self._budget_manager is not None:
-                        from aurarouter.savings.pricing import is_cloud_tier
-                        if is_cloud_tier(
-                            probe_tier,
-                            probe_prov_name,
-                            endpoint=probe_model_cfg.get("endpoint") or probe_model_cfg.get("mcp_endpoint"),
-                        ):
-                            b_status = self._check_model_budget(probe_prov_name, probe_tier, probe_model_cfg)
-                            if not b_status.allowed:
-                                probe_allowed = False
-                                budget_skipped.append(best_model_id)
+                    probe_is_cloud = is_cloud_tier(
+                        probe_tier,
+                        probe_prov_name,
+                        endpoint=probe_model_cfg.get("endpoint") or probe_model_cfg.get("mcp_endpoint"),
+                    )
+                    if self._budget_manager is not None and probe_is_cloud:
+                        b_status = self._check_model_budget(probe_prov_name, probe_tier, probe_model_cfg)
+                        if not b_status.allowed:
+                            probe_allowed = False
+                            budget_skipped.append(best_model_id)
                     probe_cats = self._get_allowed_data_cats(best_model_id)
                     if effective_categories and "*" not in probe_cats and not all(cat in probe_cats for cat in effective_categories):
                         probe_allowed = False
 
                     probe_provider = self._get_provider(best_model_id) if probe_allowed else None
                     if probe_provider is not None:
+                        probe_budgeted = self._budgeter.enforce_prompt_budget(
+                            effective_prompt,
+                            system_prefix=system_prefix,
+                            model_cfg=probe_model_cfg,
+                            budget_cfg=budget_cfg,
+                            is_cloud=probe_is_cloud,
+                            focus_symbols=focus_symbols,
+                            model_id=best_model_id,
+                        )
+                        probe_tokens_saved = _nonneg_int(
+                            probe_budgeted.tokens_saved_compression
+                        ) + _nonneg_int(probe_budgeted.tokens_saved_elision)
                         gen_kwargs = {"json_mode": json_mode}
                         if response_schema is not None:
                             gen_kwargs["response_schema"] = response_schema
                         prep_probe_imgs = self._prepare_images_for_model(norm_images, probe_model_cfg, bool(bypass_anonymization))
                         if prep_probe_imgs:
                             gen_kwargs["images"] = prep_probe_imgs
+                        if prompt_cache_key and _provider_accepts_kwarg(
+                            probe_provider.generate_with_usage, "prompt_cache_key"
+                        ):
+                            gen_kwargs["prompt_cache_key"] = str(prompt_cache_key)
                         probe_vendor = self._resolve_vendor(best_model_id, probe_model_cfg)
+                        probe_est_in = max(1, probe_budgeted.final_tokens) + img_tokens_total
                         probe_lease = self._rate_limit_tracker.reserve(
                             best_model_id,
                             probe_vendor,
-                            est_input_tokens=est_input_tokens,
-                            est_output_tokens=est_output_tokens,
+                            est_input_tokens=probe_est_in,
+                            est_output_tokens=lease_est_output,
                         )
                         probe_start = time.monotonic()
                         try:
-                            probe_result = probe_provider.generate_with_usage(effective_prompt, **gen_kwargs)
-                            probe_elapsed = time.monotonic() - probe_start
+                            probe_result = probe_provider.generate_with_usage(probe_budgeted.prompt, **gen_kwargs)
+                            probe_elapsed = max(0.0, time.monotonic() - probe_start)
 
                             # Deanonymize
                             if mapping and self._anonymization_pipeline and probe_result and probe_result.text:
@@ -1956,6 +2961,11 @@ class ComputeFabric:
                                 if getattr(probe_result, "metadata", None) is None:
                                     probe_result.metadata = {}
                                 probe_result.metadata["anonymized"] = True
+
+                            if clean_lane_ctx is not None and probe_result is not None:
+                                if getattr(probe_result, "metadata", None) is None:
+                                    probe_result.metadata = {}
+                                probe_result.metadata["lane_context"] = dict(clean_lane_ctx)
 
                             if probe_result and probe_result.text and probe_result.text.strip():
                                 probe_result.model_id = probe_result.model_id or best_model_id
@@ -1969,7 +2979,7 @@ class ComputeFabric:
                                     cb=probe_cb,
                                     lease=probe_lease,
                                     elapsed=probe_elapsed,
-                                    est_input_tokens=est_input_tokens,
+                                    est_input_tokens=probe_est_in,
                                     complexity_val=complexity_val,
                                     intent=str(intent),
                                     session_id=session_id if isinstance(session_id, str) else None,
@@ -1978,6 +2988,18 @@ class ComputeFabric:
                                     success=True,
                                     actual_input_tokens=probe_result.input_tokens,
                                     actual_output_tokens=probe_result.output_tokens,
+                                    cached_input_tokens=_nonneg_int(
+                                        getattr(probe_result, "cached_input_tokens", 0)
+                                    ),
+                                    cache_creation_tokens=_nonneg_int(
+                                        getattr(probe_result, "cache_creation_tokens", 0)
+                                    ),
+                                    reasoning_tokens=_nonneg_int(
+                                        getattr(probe_result, "reasoning_tokens", 0)
+                                    ),
+                                    request_id=request_id,
+                                    fallback_hop=len(chain),
+                                    tokens_saved_compression=probe_tokens_saved,
                                     snapshot=getattr(probe_result, "rate_limit", None),
                                     ttft_s=getattr(probe_result, "ttft_s", None),
                                 )
@@ -1985,7 +3007,7 @@ class ComputeFabric:
                             else:
                                 raise ValueError("Probe response was empty.")
                         except Exception as probe_exc:
-                            probe_elapsed = time.monotonic() - probe_start
+                            probe_elapsed = max(0.0, time.monotonic() - probe_start)
                             _, p_err = self._handle_attempt_outcome(
                                 role=role,
                                 model_id=best_model_id,
@@ -1993,19 +3015,25 @@ class ComputeFabric:
                                 cb=probe_cb,
                                 lease=probe_lease,
                                 elapsed=probe_elapsed,
-                                est_input_tokens=est_input_tokens,
+                                est_input_tokens=probe_est_in,
                                 complexity_val=complexity_val,
                                 intent=str(intent),
                                 session_id=session_id if isinstance(session_id, str) else None,
                                 routing_context=routing_context,
                                 on_model_tried=on_model_tried,
                                 success=False,
+                                request_id=request_id,
+                                fallback_hop=len(chain),
+                                tokens_saved_compression=probe_tokens_saved,
                                 exc=probe_exc,
                             )
                             errors.append(p_err)
                         finally:
                             if not probe_lease.settled:
                                 self._rate_limit_tracker.abort(probe_lease)
+
+        if best_unverified_result is not None and not strict_scorer:
+            return best_unverified_result
 
         # All models failed
         if budget_skipped and not errors:
@@ -2237,11 +3265,19 @@ class ComputeFabric:
             + img_tok_sum,
         )
         session_id = opts.get("session_id")
+        session_req_id = str(opts.get("request_id") or uuid.uuid4().hex[:16])
         raw_cplx = opts.get("complexity_score", 5)
         complexity_val = int(raw_cplx) if isinstance(raw_cplx, (int, float)) else 5
         req_caps_set = set(opts.get("required_capabilities", ()))
         if has_msg_images or intent in ("VISION_OCR", "VISION_EXTRACTION"):
             req_caps_set.add("vision")
+        total_msg_chars = len(effective_system_prompt) + sum(
+            len(str(m.get("content", ""))) for m in effective_messages
+        )
+        sess_cache_ratio = min(
+            1.0,
+            max(0.0, float(len(effective_system_prompt)) / max(1.0, float(total_msg_chars))),
+        )
 
         eval_ctx = CandidateEvalContext(
             role=role,
@@ -2249,6 +3285,7 @@ class ComputeFabric:
             complexity_score=complexity_val,
             estimated_input_tokens=raw_est_input,
             estimated_output_tokens=reserved_out_tokens,
+            cacheable_prefix_ratio=sess_cache_ratio,
             required_capabilities=frozenset(req_caps_set),
             effective_data_categories=frozenset(effective_categories),
             sovereignty_verdict_open=sovereignty_verdict_open,
@@ -2304,10 +3341,33 @@ class ComputeFabric:
                 enriched_messages.append(m_copy)
             effective_messages = enriched_messages
 
-        for model_id in chain:
+        _sess_retry_start = time.monotonic()
+        _sess_models_tried = 0
+        _sess_total_models = len(chain)
+        _sess_circuit_skips: list[str] = []
+        _sess_any_attempted = False
+        max_continuations = (
+            self._config.get_max_session_continuations()
+            if hasattr(self._config, "get_max_session_continuations")
+            else 2
+        )
+
+        for cand_idx, model_id in enumerate(chain):
             model_cfg = self._config.get_model_config(model_id)
             if not model_cfg:
                 continue
+
+            if self._retry_budget_seconds > 0 and _sess_models_tried > 0:
+                _sess_elapsed = max(0.0, time.monotonic() - _sess_retry_start)
+                if _sess_elapsed >= self._retry_budget_seconds:
+                    logger.warning(
+                        "Session retry budget exhausted after %.1fs, %d/%d providers attempted",
+                        _sess_elapsed,
+                        _sess_models_tried,
+                        _sess_total_models,
+                    )
+                    break
+            _sess_models_tried += 1
 
             provider_name = model_cfg.get("provider", "")
             hosting_tier = model_cfg.get("hosting_tier")
@@ -2317,6 +3377,7 @@ class ComputeFabric:
             if not cb.is_available():
                 logger.warning("[%s] Skipping %s in session — circuit breaker open", role.upper(), model_id)
                 errors.append(f"{model_id}: circuit breaker open")
+                _sess_circuit_skips.append(model_id)
                 if first_failed_model is None:
                     first_failed_model = model_id
                     first_fail_reason = "circuit_open"
@@ -2324,7 +3385,6 @@ class ComputeFabric:
 
             # Budget check for cloud models
             if self._budget_manager is not None:
-                from aurarouter.savings.pricing import is_cloud_tier
                 if is_cloud_tier(hosting_tier, provider_name, endpoint=model_cfg.get("endpoint") or model_cfg.get("mcp_endpoint")):
                     status = self._check_model_budget(provider_name, hosting_tier, model_cfg)
                     if not status.allowed:
@@ -2348,15 +3408,12 @@ class ComputeFabric:
             if provider is None:
                 continue
 
-            # v2.1: Ephemeral O(N) context projection when candidate context_limit < raw session size
-            target_ctx_limit = int(
-                model_cfg.get("context_limit")
-                or model_cfg.get("context_window")
-                or (model_cfg.get("parameters") or {}).get("n_ctx")
-                or 0
-            )
+            _sess_any_attempted = True
+            # v2.1 / v2.2: Ephemeral O(N) context projection with resolve_effective_context_limit
+            target_ctx_limit = resolve_effective_context_limit(model_cfg)
             projected = None
             was_projected = False
+            sess_tokens_saved = 0
             if proj_enabled and target_ctx_limit > 0:
                 projected = self._session_projector.project(
                     messages=effective_messages,
@@ -2375,6 +3432,8 @@ class ComputeFabric:
                 candidate_sys_prompt = projected.system_prompt
                 est_input = max(1, projected.estimated_input_tokens)
                 was_projected = projected.was_projected
+                if was_projected:
+                    sess_tokens_saved = max(0, raw_est_input - est_input)
                 if was_projected and isinstance(session_id, str) and session_id:
                     self._trace_logger.log_stage(session_id, "failover_context_projection", {
                         "model_id": model_id,
@@ -2429,17 +3488,24 @@ class ComputeFabric:
                     candidate_messages, system_prompt=candidate_sys_prompt, **gen_kwargs
                 )
 
-                # Auto-continuation loop (Task 1.1)
-                max_continuations = 3
+                # Bounded auto-continuation loop using tail-bounded partial response
                 continuations = 0
                 while result and result.finish_reason == "length" and continuations < max_continuations:
-                    logger.info(f"[{role.upper()}] Response truncated (length), auto-continuing... ({continuations+1}/{max_continuations})")
-
-                    # Add partial response to history and ask for continuation
-                    messages_with_partial = list(candidate_messages)
-                    messages_with_partial.append({"role": "assistant", "content": result.text})
-                    messages_with_partial.append({"role": "user", "content": "continue"})
-
+                    if (
+                        self._retry_budget_seconds > 0
+                        and max(0.0, time.monotonic() - _sess_retry_start) >= self._retry_budget_seconds
+                    ):
+                        break
+                    logger.info(
+                        "[%s] Response truncated (length), auto-continuing... (%d/%d)",
+                        role.upper(),
+                        continuations + 1,
+                        max_continuations,
+                    )
+                    messages_with_partial = _build_tail_continuation_messages(
+                        candidate_messages,
+                        result.text,
+                    )
                     next_result = provider.generate_with_history(
                         messages_with_partial, system_prompt=candidate_sys_prompt, **gen_kwargs
                     )
@@ -2447,10 +3513,18 @@ class ComputeFabric:
                     if not next_result or not next_result.text:
                         break
 
-                    # Concatenate text and sum tokens
                     result.text += next_result.text
-                    result.input_tokens += next_result.input_tokens
-                    result.output_tokens += next_result.output_tokens
+                    result.input_tokens = _nonneg_int(result.input_tokens) + _nonneg_int(next_result.input_tokens)
+                    result.output_tokens = _nonneg_int(result.output_tokens) + _nonneg_int(next_result.output_tokens)
+                    result.cached_input_tokens = _nonneg_int(
+                        getattr(result, "cached_input_tokens", 0)
+                    ) + _nonneg_int(getattr(next_result, "cached_input_tokens", 0))
+                    result.cache_creation_tokens = _nonneg_int(
+                        getattr(result, "cache_creation_tokens", 0)
+                    ) + _nonneg_int(getattr(next_result, "cache_creation_tokens", 0))
+                    result.reasoning_tokens = _nonneg_int(
+                        getattr(result, "reasoning_tokens", 0)
+                    ) + _nonneg_int(getattr(next_result, "reasoning_tokens", 0))
                     result.finish_reason = next_result.finish_reason
                     continuations += 1
 
@@ -2461,7 +3535,7 @@ class ComputeFabric:
                         result.metadata = {}
                     result.metadata["anonymized"] = True
 
-                elapsed = time.monotonic() - start
+                elapsed = max(0.0, time.monotonic() - start)
 
                 if result and result.text and result.text.strip():
                     result.model_id = result.model_id or model_id
@@ -2495,6 +3569,12 @@ class ComputeFabric:
                         success=True,
                         actual_input_tokens=result.input_tokens,
                         actual_output_tokens=result.output_tokens,
+                        cached_input_tokens=_nonneg_int(getattr(result, "cached_input_tokens", 0)),
+                        cache_creation_tokens=_nonneg_int(getattr(result, "cache_creation_tokens", 0)),
+                        reasoning_tokens=_nonneg_int(getattr(result, "reasoning_tokens", 0)),
+                        request_id=session_req_id,
+                        fallback_hop=cand_idx,
+                        tokens_saved_compression=sess_tokens_saved,
                         snapshot=getattr(result, "rate_limit", None),
                         ttft_s=getattr(result, "ttft_s", None),
                     )
@@ -2502,7 +3582,7 @@ class ComputeFabric:
                 else:
                     raise ValueError("Empty response")
             except Exception as e:
-                elapsed = time.monotonic() - start
+                elapsed = max(0.0, time.monotonic() - start)
                 reason_code, err_msg = self._handle_attempt_outcome(
                     role=role,
                     model_id=model_id,
@@ -2515,6 +3595,9 @@ class ComputeFabric:
                     intent=str(intent),
                     session_id=session_id if isinstance(session_id, str) else None,
                     success=False,
+                    request_id=session_req_id,
+                    fallback_hop=cand_idx,
+                    tokens_saved_compression=sess_tokens_saved,
                     exc=e,
                 )
                 errors.append(err_msg)
@@ -2525,6 +3608,95 @@ class ComputeFabric:
             finally:
                 if not lease.settled:
                     self._rate_limit_tracker.abort(lease)
+
+        # RT1: Last-resort probe in execute_session when all skips were circuit-breaker-only
+        if _sess_circuit_skips and not _sess_any_attempted:
+            best_mid = max(
+                _sess_circuit_skips,
+                key=lambda mid: self._circuit_breakers.get_or_create(mid).seconds_since_last_failure() or 0.0,
+            )
+            probe_cb = self._circuit_breakers.get_or_create(best_mid)
+            if probe_cb.is_available():
+                probe_cfg = self._config.get_model_config(best_mid)
+                probe_prov = self._get_provider(best_mid) if probe_cfg else None
+                if probe_cfg and probe_prov is not None:
+                    probe_prov_name = probe_cfg.get("provider", "")
+                    probe_vendor = self._resolve_vendor(best_mid, probe_cfg)
+                    probe_msgs = self._sanitize_messages_for_model(
+                        [dict(m) for m in effective_messages], probe_cfg, bool(bypass_anonymization)
+                    )
+                    probe_lease = self._rate_limit_tracker.reserve(
+                        best_mid,
+                        probe_vendor,
+                        est_input_tokens=raw_est_input,
+                        est_output_tokens=min(512, reserved_out_tokens),
+                    )
+                    p_start = time.monotonic()
+                    try:
+                        p_kwargs: dict = {"json_mode": json_mode}
+                        if return_tokens:
+                            p_kwargs["return_tokens"] = True
+                        if session_schema is not None:
+                            p_kwargs["response_schema"] = session_schema
+                        p_res = probe_prov.generate_with_history(
+                            probe_msgs, system_prompt=effective_system_prompt, **p_kwargs
+                        )
+                        p_elapsed = max(0.0, time.monotonic() - p_start)
+                        if mapping and self._anonymization_pipeline and p_res and p_res.text:
+                            p_res.text = self._anonymization_pipeline.deanonymize(p_res.text, mapping)
+                        if p_res and p_res.text and p_res.text.strip():
+                            p_res.model_id = p_res.model_id or best_mid
+                            p_res.provider = p_res.provider or probe_prov_name
+                            clean_p, gist_p = extract_gist(p_res.text)
+                            p_res.text = clean_p
+                            if gist_p:
+                                p_res.gist = gist_p
+                            self._handle_attempt_outcome(
+                                role=role,
+                                model_id=best_mid,
+                                provider_name=probe_prov_name,
+                                cb=probe_cb,
+                                lease=probe_lease,
+                                elapsed=p_elapsed,
+                                est_input_tokens=raw_est_input,
+                                complexity_val=complexity_val,
+                                intent=str(intent),
+                                session_id=session_id if isinstance(session_id, str) else None,
+                                success=True,
+                                actual_input_tokens=p_res.input_tokens,
+                                actual_output_tokens=p_res.output_tokens,
+                                cached_input_tokens=_nonneg_int(getattr(p_res, "cached_input_tokens", 0)),
+                                cache_creation_tokens=_nonneg_int(getattr(p_res, "cache_creation_tokens", 0)),
+                                reasoning_tokens=_nonneg_int(getattr(p_res, "reasoning_tokens", 0)),
+                                request_id=session_req_id,
+                                fallback_hop=len(chain),
+                                snapshot=getattr(p_res, "rate_limit", None),
+                                ttft_s=getattr(p_res, "ttft_s", None),
+                            )
+                            return p_res
+                        raise ValueError("Empty probe response")
+                    except Exception as p_exc:
+                        p_elapsed = max(0.0, time.monotonic() - p_start)
+                        _, p_err = self._handle_attempt_outcome(
+                            role=role,
+                            model_id=best_mid,
+                            provider_name=probe_prov_name,
+                            cb=probe_cb,
+                            lease=probe_lease,
+                            elapsed=p_elapsed,
+                            est_input_tokens=raw_est_input,
+                            complexity_val=complexity_val,
+                            intent=str(intent),
+                            session_id=session_id if isinstance(session_id, str) else None,
+                            success=False,
+                            request_id=session_req_id,
+                            fallback_hop=len(chain),
+                            exc=p_exc,
+                        )
+                        errors.append(p_err)
+                    finally:
+                        if not probe_lease.settled:
+                            self._rate_limit_tracker.abort(probe_lease)
 
         if budget_skipped and not errors:
             return GenerateResult(
@@ -2682,10 +3854,31 @@ class ComputeFabric:
                 return
 
         session_id = opts.get("session_id", getattr(routing_context, "session_id", None))
+        stream_req_id = str(opts.get("request_id") or uuid.uuid4().hex[:16])
+        budget_cfg = self._get_budget_cfg()
+        stream_sys_prefix = str(opts.get("system_prefix", "") or "")
+        raw_focus = opts.get("focus_symbols")
+        stream_focus = (
+            {str(s) for s in raw_focus if s}
+            if isinstance(raw_focus, (list, tuple, set, frozenset))
+            else None
+        )
+        if opts.get("cacheable_prefix_ratio") is not None:
+            stream_cache_ratio = min(1.0, _finite_nonneg_float(opts.get("cacheable_prefix_ratio"), default=0.0))
+        elif stream_sys_prefix:
+            stream_cache_ratio = min(
+                1.0,
+                max(0.0, float(len(stream_sys_prefix)) / max(1.0, float(len(prompt)))),
+            )
+        else:
+            stream_cache_ratio = 0.0
+
         raw_cplx = opts.get("complexity_score", getattr(routing_context, "complexity_score", 5))
         complexity_val = int(raw_cplx) if isinstance(raw_cplx, (int, float)) else 5
-        est_input = max(1, len(prompt) // 4) + sum(img.estimate_tokens() for img in norm_images)
-        est_output = int(opts.get("max_tokens", 512))
+        stream_img_toks = sum(img.estimate_tokens() for img in norm_images)
+        est_input = max(1, len(prompt) // 4) + stream_img_toks
+        est_output = int(opts.get("max_tokens", 0))
+        lease_stream_out = est_output if est_output > 0 else 512
         stream_req_caps = set(opts.get("required_capabilities", ()))
         if norm_images or intent in ("VISION_OCR", "VISION_EXTRACTION"):
             stream_req_caps.add("vision")
@@ -2696,6 +3889,7 @@ class ComputeFabric:
             complexity_score=complexity_val,
             estimated_input_tokens=est_input,
             estimated_output_tokens=est_output,
+            cacheable_prefix_ratio=stream_cache_ratio,
             required_capabilities=frozenset(stream_req_caps),
             effective_data_categories=frozenset(effective_categories),
             sovereignty_verdict_open=sovereignty_verdict_open,
@@ -2711,29 +3905,42 @@ class ComputeFabric:
         )
         chain, _ = self._apply_routing_stack(chain, eval_ctx)
         stream_cfg = self._get_stream_cfg()
+        _stream_retry_start = time.monotonic()
+        _stream_models_tried = 0
+        _stream_circuit_skips: list[str] = []
+        _stream_any_attempted = False
 
-        for model_id in chain:
+        for cand_idx, model_id in enumerate(chain):
             model_cfg = self._config.get_model_config(model_id)
             if not model_cfg or not isinstance(model_cfg, dict):
                 continue
 
+            if self._retry_budget_seconds > 0 and _stream_models_tried > 0:
+                if max(0.0, time.monotonic() - _stream_retry_start) >= self._retry_budget_seconds:
+                    break
+            _stream_models_tried += 1
+
             provider_name = model_cfg.get("provider", "")
             hosting_tier = model_cfg.get("hosting_tier")
+            cand_is_cloud = is_cloud_tier(
+                hosting_tier,
+                provider_name,
+                endpoint=model_cfg.get("endpoint") or model_cfg.get("mcp_endpoint"),
+            )
 
             cb = self._circuit_breakers.get_or_create(model_id)
             cb_prev_state, _ = cb.peek_state()
             if not cb.is_available():
                 logger.warning("[%s] Skipping %s in stream — circuit breaker open", role.upper(), model_id)
+                _stream_circuit_skips.append(model_id)
                 self._fire_callback(on_model_tried, role, model_id, False, 0.0)
                 continue
 
-            if self._budget_manager is not None:
-                from aurarouter.savings.pricing import is_cloud_tier
-                if is_cloud_tier(hosting_tier, provider_name, endpoint=model_cfg.get("endpoint") or model_cfg.get("mcp_endpoint")):
-                    status = self._check_model_budget(provider_name, hosting_tier, model_cfg)
-                    if not status.allowed:
-                        self._fire_callback(on_model_tried, role, model_id, False, 0.0)
-                        continue
+            if self._budget_manager is not None and cand_is_cloud:
+                status = self._check_model_budget(provider_name, hosting_tier, model_cfg)
+                if not status.allowed:
+                    self._fire_callback(on_model_tried, role, model_id, False, 0.0)
+                    continue
 
             model_categories = self._get_allowed_data_cats(model_id)
             if effective_categories and "*" not in model_categories and not all(cat in model_categories for cat in effective_categories):
@@ -2746,12 +3953,28 @@ class ComputeFabric:
             if provider is None:
                 continue
 
+            _stream_any_attempted = True
+            stream_budgeted = self._budgeter.enforce_prompt_budget(
+                prompt,
+                system_prefix=stream_sys_prefix,
+                model_cfg=model_cfg,
+                budget_cfg=budget_cfg,
+                is_cloud=cand_is_cloud,
+                focus_symbols=stream_focus,
+                model_id=model_id,
+            )
+            cand_stream_prompt = stream_budgeted.prompt
+            cand_stream_est_in = max(1, stream_budgeted.final_tokens) + stream_img_toks
+            cand_stream_saved = _nonneg_int(
+                stream_budgeted.tokens_saved_compression
+            ) + _nonneg_int(stream_budgeted.tokens_saved_elision)
+
             prov_key = self._resolve_vendor(model_id, model_cfg)
             lease = self._rate_limit_tracker.reserve(
                 model_id,
                 prov_key,
-                est_input_tokens=est_input,
-                est_output_tokens=est_output,
+                est_input_tokens=cand_stream_est_in,
+                est_output_tokens=lease_stream_out,
             )
             util = self._rate_limit_tracker.peek_utilization(
                 model_id, prov_key, fallback_provider=provider_name
@@ -2761,7 +3984,7 @@ class ComputeFabric:
                 provider=prov_key,
                 routing_mode=self._routing_stack.mode,
                 headroom_score=util.headroom_score,
-                projection_applied=False,
+                projection_applied=bool(stream_budgeted.was_compressed or stream_budgeted.was_elided),
             )
 
             if util.state == RateState.NEARING_SATURATION or cb_prev_state == "half_open":
@@ -2781,7 +4004,7 @@ class ComputeFabric:
                 if prep_stream_imgs:
                     stream_kwargs["images"] = prep_stream_imgs
 
-                agen = provider.generate_stream(prompt, **stream_kwargs).__aiter__()
+                agen = provider.generate_stream(cand_stream_prompt, **stream_kwargs).__aiter__()
                 try:
                     if ttft_deadline > 0:
                         first_token = await asyncio.wait_for(agen.__anext__(), timeout=ttft_deadline)
@@ -2790,7 +4013,7 @@ class ComputeFabric:
                 except StopAsyncIteration:
                     raise ValueError("Empty stream response")
 
-                ttft_s = time.monotonic() - start_stream
+                ttft_s = max(0.0, time.monotonic() - start_stream)
                 tokens_yielded = True
                 out_chars += len(first_token)
                 yield first_token
@@ -2799,12 +4022,12 @@ class ComputeFabric:
                     out_chars += len(token)
                     yield token
 
-                elapsed_stream = time.monotonic() - start_stream
+                elapsed_stream = max(0.0, time.monotonic() - start_stream)
                 stream_meta, simulated = _consume_provider_stream_meta(provider)
                 actual_in = (
                     stream_meta.input_tokens
                     if stream_meta is not None and stream_meta.input_tokens > 0
-                    else est_input
+                    else cand_stream_est_in
                 )
                 actual_out = (
                     stream_meta.output_tokens
@@ -2819,7 +4042,7 @@ class ComputeFabric:
                     cb=cb,
                     lease=lease,
                     elapsed=elapsed_stream,
-                    est_input_tokens=est_input,
+                    est_input_tokens=cand_stream_est_in,
                     complexity_val=complexity_val,
                     intent=str(intent),
                     session_id=session_id if isinstance(session_id, str) else None,
@@ -2828,12 +4051,24 @@ class ComputeFabric:
                     success=True,
                     actual_input_tokens=actual_in,
                     actual_output_tokens=actual_out,
+                    cached_input_tokens=_nonneg_int(
+                        getattr(stream_meta, "cached_input_tokens", 0)
+                    ),
+                    cache_creation_tokens=_nonneg_int(
+                        getattr(stream_meta, "cache_creation_tokens", 0)
+                    ),
+                    reasoning_tokens=_nonneg_int(
+                        getattr(stream_meta, "reasoning_tokens", 0)
+                    ),
+                    request_id=stream_req_id,
+                    fallback_hop=cand_idx,
+                    tokens_saved_compression=cand_stream_saved,
                     snapshot=stream_meta.rate_limit if stream_meta is not None else None,
                     ttft_s=eff_ttft,
                 )
                 return
             except Exception as e:
-                elapsed_stream = time.monotonic() - start_stream
+                elapsed_stream = max(0.0, time.monotonic() - start_stream)
                 _consume_provider_stream_meta(provider)
                 self._handle_attempt_outcome(
                     role=role,
@@ -2842,13 +4077,16 @@ class ComputeFabric:
                     cb=cb,
                     lease=lease,
                     elapsed=elapsed_stream,
-                    est_input_tokens=est_input,
+                    est_input_tokens=cand_stream_est_in,
                     complexity_val=complexity_val,
                     intent=str(intent),
                     session_id=session_id if isinstance(session_id, str) else None,
                     routing_context=routing_context,
                     on_model_tried=on_model_tried if not tokens_yielded else None,
                     success=False,
+                    request_id=stream_req_id,
+                    fallback_hop=cand_idx,
+                    tokens_saved_compression=cand_stream_saved,
                     exc=e,
                 )
                 if tokens_yielded:
@@ -2862,6 +4100,117 @@ class ComputeFabric:
                         await agen.aclose()
                     except Exception:
                         pass
+
+        # RT1: Last-resort probe in execute_stream when all skips were circuit-breaker-only
+        if _stream_circuit_skips and not _stream_any_attempted:
+            best_mid = max(
+                _stream_circuit_skips,
+                key=lambda mid: self._circuit_breakers.get_or_create(mid).seconds_since_last_failure() or 0.0,
+            )
+            probe_cb = self._circuit_breakers.get_or_create(best_mid)
+            if probe_cb.is_available():
+                p_cfg = self._config.get_model_config(best_mid)
+                p_prov = self._get_provider(best_mid) if p_cfg else None
+                if p_cfg and p_prov is not None:
+                    p_prov_name = p_cfg.get("provider", "")
+                    p_vendor = self._resolve_vendor(best_mid, p_cfg)
+                    p_lease = self._rate_limit_tracker.reserve(
+                        best_mid,
+                        p_vendor,
+                        est_input_tokens=est_input,
+                        est_output_tokens=lease_stream_out,
+                    )
+                    p_tokens_yielded = False
+                    p_start = time.monotonic()
+                    p_chars = 0
+                    p_agen = None
+                    try:
+                        p_kwargs: dict = {"json_mode": json_mode}
+                        if response_schema is not None:
+                            p_kwargs["response_schema"] = response_schema
+                        p_imgs = self._prepare_images_for_model(norm_images, p_cfg, bool(bypass_anonymization))
+                        if p_imgs:
+                            p_kwargs["images"] = p_imgs
+                        p_deadline = float(stream_cfg.get("saturated_ttft_timeout_seconds", 5.0))
+                        p_agen = p_prov.generate_stream(prompt, **p_kwargs).__aiter__()
+                        try:
+                            first_tok = (
+                                await asyncio.wait_for(p_agen.__anext__(), timeout=p_deadline)
+                                if p_deadline > 0
+                                else await p_agen.__anext__()
+                            )
+                        except StopAsyncIteration:
+                            raise ValueError("Empty probe stream response")
+                        p_ttft = max(0.0, time.monotonic() - p_start)
+                        p_tokens_yielded = True
+                        p_chars += len(first_tok)
+                        yield first_tok
+                        async for tok in p_agen:
+                            p_chars += len(tok)
+                            yield tok
+                        p_elapsed = max(0.0, time.monotonic() - p_start)
+                        p_meta, p_sim = _consume_provider_stream_meta(p_prov)
+                        self._handle_attempt_outcome(
+                            role=role,
+                            model_id=best_mid,
+                            provider_name=p_prov_name,
+                            cb=probe_cb,
+                            lease=p_lease,
+                            elapsed=p_elapsed,
+                            est_input_tokens=est_input,
+                            complexity_val=complexity_val,
+                            intent=str(intent),
+                            session_id=session_id if isinstance(session_id, str) else None,
+                            routing_context=routing_context,
+                            on_model_tried=on_model_tried,
+                            success=True,
+                            actual_input_tokens=(
+                                p_meta.input_tokens
+                                if p_meta is not None and p_meta.input_tokens > 0
+                                else est_input
+                            ),
+                            actual_output_tokens=(
+                                p_meta.output_tokens
+                                if p_meta is not None and p_meta.output_tokens > 0
+                                else max(1, p_chars // 4)
+                            ),
+                            request_id=stream_req_id,
+                            fallback_hop=len(chain),
+                            snapshot=p_meta.rate_limit if p_meta is not None else None,
+                            ttft_s=(p_meta.ttft_s if p_meta is not None else None) if p_sim else p_ttft,
+                        )
+                        return
+                    except Exception as p_exc:
+                        p_elapsed = max(0.0, time.monotonic() - p_start)
+                        _consume_provider_stream_meta(p_prov)
+                        self._handle_attempt_outcome(
+                            role=role,
+                            model_id=best_mid,
+                            provider_name=p_prov_name,
+                            cb=probe_cb,
+                            lease=p_lease,
+                            elapsed=p_elapsed,
+                            est_input_tokens=est_input,
+                            complexity_val=complexity_val,
+                            intent=str(intent),
+                            session_id=session_id if isinstance(session_id, str) else None,
+                            routing_context=routing_context,
+                            on_model_tried=on_model_tried if not p_tokens_yielded else None,
+                            success=False,
+                            request_id=stream_req_id,
+                            fallback_hop=len(chain),
+                            exc=p_exc,
+                        )
+                        if p_tokens_yielded:
+                            raise
+                    finally:
+                        if not p_lease.settled:
+                            self._rate_limit_tracker.abort(p_lease)
+                        if p_agen is not None and hasattr(p_agen, "aclose"):
+                            try:
+                                await p_agen.aclose()
+                            except Exception:
+                                pass
 
         yield ""
 
@@ -2982,7 +4331,40 @@ class ComputeFabric:
     # -------------------------------------------------------------------
 
     def close(self) -> None:
-        """Shut down background resources. Safe to call multiple times."""
+        """Flush telemetry/usage stores, persist cooldowns, close cached providers, and shut down background pools."""
+        if self._cooldown_store is not None:
+            try:
+                if hasattr(self._rate_limit_tracker, "save_cooldowns"):
+                    self._rate_limit_tracker.save_cooldowns()
+            except Exception:
+                logger.debug("Failed saving rate-limit cooldowns on close()", exc_info=True)
+            try:
+                self._cooldown_store.persist_circuit_breakers(self._circuit_breakers)
+            except Exception:
+                logger.debug("Failed persisting circuit breakers on close()", exc_info=True)
+
+        if self._usage_store is not None and callable(getattr(self._usage_store, "flush", None)):
+            try:
+                self._usage_store.flush()
+            except Exception:
+                logger.debug("Failed flushing UsageStore on close()", exc_info=True)
+
+        if callable(getattr(self._trace_logger, "flush", None)):
+            try:
+                self._trace_logger.flush()
+            except Exception:
+                logger.debug("Failed flushing TraceLogger on close()", exc_info=True)
+
+        with self._provider_cache_lock:
+            cached_providers = list(self._provider_cache.values())
+        for prov in cached_providers:
+            close_fn = getattr(prov, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    logger.debug("Failed closing cached provider on close()", exc_info=True)
+
         self._event_reporter.shutdown(wait=False)
 
     async def execute_monologue(

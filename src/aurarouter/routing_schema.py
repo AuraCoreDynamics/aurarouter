@@ -7,6 +7,7 @@ casts inside ``ComputeFabric``.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -15,6 +16,20 @@ from aurarouter._logging import get_logger
 logger = get_logger("AuraRouter.RoutingSchema")
 
 VALID_ROUTING_STACK_MODES = {"off", "shadow", "active"}
+_FACTOR_NAME_ALIASES: dict[str, str] = {
+    "capability": "capability",
+    "headroom": "headroom",
+    "latency": "headroom",
+    "health": "health",
+    "cache": "cache",
+    "cost": "cost",
+}
+_NEUTRAL_FACTOR_EXPONENTS: dict[str, float] = {
+    "capability": 1.0,
+    "headroom": 1.0,
+    "health": 1.0,
+    "cache": 1.0,
+}
 
 
 @dataclass
@@ -55,6 +70,10 @@ def _coerce_float(
         warnings.append(f"{field_path}={val!r} is not numeric; using default {default}")
         return default
 
+    if not math.isfinite(num):
+        warnings.append(f"{field_path}={val!r} is not finite; using default {default}")
+        return default
+
     if strict_positive and num <= 0.0:
         warnings.append(f"{field_path}={num} must be > 0; using default {default}")
         return default
@@ -74,6 +93,7 @@ def _coerce_int(
     warnings: list[str],
     *,
     min_val: int = 0,
+    max_val: int | None = None,
     strict_positive: bool = False,
 ) -> int | None:
     if val is None:
@@ -81,9 +101,12 @@ def _coerce_int(
     if isinstance(val, bool):
         warnings.append(f"{field_path}={val!r} is bool, expected int; using default {default}")
         return default
+    if isinstance(val, float) and not math.isfinite(val):
+        warnings.append(f"{field_path}={val!r} is not finite; using default {default}")
+        return default
     try:
         num = int(val)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         warnings.append(f"{field_path}={val!r} is not an integer; using default {default}")
         return default
 
@@ -93,6 +116,9 @@ def _coerce_int(
     if num < min_val:
         warnings.append(f"{field_path}={num} < {min_val}; clamping to {min_val}")
         return min_val
+    if max_val is not None and num > max_val:
+        warnings.append(f"{field_path}={num} > {max_val}; clamping to {max_val}")
+        return max_val
     return num
 
 
@@ -125,6 +151,16 @@ def _normalize_quota_map(
                 )
                 if val is not None:
                     entry[q_key] = val
+        if "tpm" in q_raw and q_raw["tpm"] is not None:
+            tpm_val = _coerce_int(
+                q_raw["tpm"],
+                None,
+                f"{section_path}.{name}.tpm",
+                warnings,
+                strict_positive=True,
+            )
+            if tpm_val is not None and "itpm" not in entry:
+                entry["itpm"] = tpm_val
         if "warning_threshold" in q_raw and q_raw["warning_threshold"] is not None:
             entry["warning_threshold"] = _coerce_float(
                 q_raw["warning_threshold"],
@@ -166,6 +202,30 @@ def normalize_rate_limits_config(
         min_val=1,
         strict_positive=True,
     )
+    per_model_quotas = _normalize_quota_map(
+        cfg.get("per_model"), default_warn, "rate_limits.per_model", local_warnings
+    )
+    model_quotas = _normalize_quota_map(
+        cfg.get("models"), default_warn, "rate_limits.models", local_warnings
+    )
+    merged_models: dict[str, dict[str, Any]] = dict(per_model_quotas)
+    for model_id, quota_cfg in model_quotas.items():
+        if model_id in merged_models:
+            merged_models[model_id] = {**merged_models[model_id], **quota_cfg}
+        else:
+            merged_models[model_id] = quota_cfg
+
+    raw_state_path = cfg.get("state_path")
+    if raw_state_path is None:
+        state_path = ""
+    elif isinstance(raw_state_path, str):
+        state_path = raw_state_path.strip()
+    else:
+        local_warnings.append(
+            f"rate_limits.state_path={raw_state_path!r} is not a string; using default ''"
+        )
+        state_path = ""
+
     result = {
         "enabled": _coerce_bool(cfg.get("enabled"), True, "rate_limits.enabled", local_warnings),
         "default_warning_threshold": default_warn,
@@ -173,17 +233,88 @@ def normalize_rate_limits_config(
         "emit_ietf_headers": _coerce_bool(
             cfg.get("emit_ietf_headers"), False, "rate_limits.emit_ietf_headers", local_warnings
         ),
+        "persist_cooldowns": _coerce_bool(
+            cfg.get("persist_cooldowns"), True, "rate_limits.persist_cooldowns", local_warnings
+        ),
+        "state_path": state_path,
         "providers": _normalize_quota_map(
             cfg.get("providers"), default_warn, "rate_limits.providers", local_warnings
         ),
-        "models": _normalize_quota_map(
-            cfg.get("models"), default_warn, "rate_limits.models", local_warnings
-        ),
+        "models": merged_models,
     }
     if warnings is None:
         for w in local_warnings:
             logger.warning("config schema warning: %s", w)
     return result
+
+
+def _normalize_routing_factor_exponents(
+    raw_factors: Any,
+    warnings: list[str],
+) -> tuple[dict[str, float], float | None]:
+    """Normalize ``routing_stack.factors`` list into clamped multiplicative exponents."""
+    if raw_factors is None:
+        return dict(_NEUTRAL_FACTOR_EXPONENTS), None
+    if not isinstance(raw_factors, list):
+        warnings.append(
+            f"routing_stack.factors must be a list; ignoring {type(raw_factors).__name__}"
+        )
+        return dict(_NEUTRAL_FACTOR_EXPONENTS), None
+
+    weights: dict[str, float] = {}
+    for idx, item in enumerate(raw_factors):
+        if not isinstance(item, dict):
+            warnings.append(f"routing_stack.factors[{idx}] must be a dict; ignoring")
+            continue
+        raw_name = item.get("name")
+        canonical = _FACTOR_NAME_ALIASES.get(str(raw_name).strip().lower()) if isinstance(raw_name, str) else None
+        if canonical is None:
+            warnings.append(f"routing_stack.factors[{idx}].name={raw_name!r} is unrecognized; ignoring")
+            continue
+        raw_weight = item.get("weight")
+        if isinstance(raw_weight, bool) or raw_weight is None:
+            warnings.append(
+                f"routing_stack.factors[{idx}].weight={raw_weight!r} is invalid; ignoring"
+            )
+            continue
+        try:
+            w = float(raw_weight)
+        except (TypeError, ValueError):
+            warnings.append(
+                f"routing_stack.factors[{idx}].weight={raw_weight!r} is not numeric; ignoring"
+            )
+            continue
+        if not math.isfinite(w) or w < 0.0:
+            warnings.append(
+                f"routing_stack.factors[{idx}].weight={raw_weight!r} must be finite and >= 0; ignoring"
+            )
+            continue
+        weights[canonical] = weights.get(canonical, 0.0) + w
+
+    present_non_cost = [k for k in ("capability", "headroom", "health", "cache") if k in weights]
+    non_cost_sum = sum(weights[k] for k in present_non_cost)
+
+    exponents = dict(_NEUTRAL_FACTOR_EXPONENTS)
+    if not present_non_cost or non_cost_sum <= 1e-9:
+        if present_non_cost:
+            warnings.append(
+                "routing_stack.factors non-cost weight sum <= 1e-9; falling back to neutral exponents"
+            )
+    else:
+        scale = float(len(present_non_cost)) / max(non_cost_sum, 1e-9)
+        for key in present_non_cost:
+            exponents[key] = min(2.0, max(0.0, weights[key] * scale))
+
+    derived_lambda: float | None = None
+    if "cost" in weights:
+        cost_w = weights["cost"]
+        total_sum = non_cost_sum + cost_w
+        if total_sum <= 1e-9 or cost_w <= 1e-12:
+            derived_lambda = 0.0
+        else:
+            derived_lambda = min(10.0, max(0.0, 1.75 * (cost_w / max(total_sum, 1e-9))))
+
+    return exponents, derived_lambda
 
 
 def normalize_routing_stack_config(
@@ -209,8 +340,16 @@ def normalize_routing_stack_config(
         )
         mode = default_mode
 
+    factor_exponents, derived_lambda = _normalize_routing_factor_exponents(
+        cfg.get("factors"), local_warnings
+    )
+    default_lambda = derived_lambda if derived_lambda is not None else 0.35
+
     result = {
         "mode": mode,
+        "audit_enabled": _coerce_bool(
+            cfg.get("audit_enabled"), True, "routing_stack.audit_enabled", local_warnings
+        ),
         "bandit_enabled": _coerce_bool(
             cfg.get("bandit_enabled"), True, "routing_stack.bandit_enabled", local_warnings
         ),
@@ -222,7 +361,7 @@ def normalize_routing_stack_config(
         ),
         "cost_lambda_max": _coerce_float(
             cfg.get("cost_lambda_max"),
-            0.35,
+            default_lambda,
             "routing_stack.cost_lambda_max",
             local_warnings,
             min_val=0.0,
@@ -236,6 +375,7 @@ def normalize_routing_stack_config(
             min_val=0.0,
             max_val=5.0,
         ),
+        "factor_exponents": factor_exponents,
     }
     if warnings is None:
         for w in local_warnings:
@@ -256,9 +396,25 @@ def normalize_failover_projection_config(
         raw = {}
     cfg = raw or {}
 
+    default_head = 0.35
+    default_tail = 0.45
+    reduction_factor: float | None = None
+    if cfg.get("context_reduction_factor") is not None:
+        reduction_factor = _coerce_float(
+            cfg.get("context_reduction_factor"),
+            0.80,
+            "sessions.failover_projection.context_reduction_factor",
+            local_warnings,
+            min_val=0.05,
+            max_val=1.0,
+        )
+        scale = reduction_factor / 0.80
+        default_head = min(0.95, max(0.01, round(0.35 * scale, 4)))
+        default_tail = min(0.95, max(0.01, round(0.45 * scale, 4)))
+
     head_ratio = _coerce_float(
         cfg.get("active_turn_head_keep_ratio"),
-        0.35,
+        default_head,
         "sessions.failover_projection.active_turn_head_keep_ratio",
         local_warnings,
         min_val=0.01,
@@ -266,7 +422,7 @@ def normalize_failover_projection_config(
     )
     tail_ratio = _coerce_float(
         cfg.get("active_turn_tail_keep_ratio"),
-        0.45,
+        default_tail,
         "sessions.failover_projection.active_turn_tail_keep_ratio",
         local_warnings,
         min_val=0.01,
@@ -278,6 +434,14 @@ def normalize_failover_projection_config(
         "sessions.failover_projection.reserved_output_tokens",
         local_warnings,
         min_val=0,
+    )
+    projection_depth = _coerce_int(
+        cfg.get("projection_depth"),
+        None,
+        "sessions.failover_projection.projection_depth",
+        local_warnings,
+        min_val=1,
+        strict_positive=True,
     )
 
     result = {
@@ -295,6 +459,7 @@ def normalize_failover_projection_config(
         "reserved_output_tokens": 2048 if reserved_out is None else reserved_out,
         "active_turn_head_keep_ratio": head_ratio,
         "active_turn_tail_keep_ratio": tail_ratio,
+        "projection_depth": projection_depth,
         "inject_failover_header": _coerce_bool(
             cfg.get("inject_failover_header"),
             True,
@@ -320,21 +485,291 @@ def normalize_streaming_config(
         raw = {}
     cfg = raw or {}
 
+    has_ttft_seconds = "ttft_timeout_seconds" in cfg and cfg["ttft_timeout_seconds"] is not None
+    raw_ttft = cfg.get("ttft_timeout_seconds") if has_ttft_seconds else cfg.get("ttft_timeout_s")
+    ttft_field = (
+        "streaming.ttft_timeout_seconds"
+        if has_ttft_seconds or "ttft_timeout_s" not in cfg
+        else "streaming.ttft_timeout_s"
+    )
+
+    has_sat_seconds = (
+        "saturated_ttft_timeout_seconds" in cfg
+        and cfg["saturated_ttft_timeout_seconds"] is not None
+    )
+    raw_sat_ttft = (
+        cfg.get("saturated_ttft_timeout_seconds")
+        if has_sat_seconds
+        else cfg.get("saturated_ttft_timeout_s")
+    )
+    sat_ttft_field = (
+        "streaming.saturated_ttft_timeout_seconds"
+        if has_sat_seconds or "saturated_ttft_timeout_s" not in cfg
+        else "streaming.saturated_ttft_timeout_s"
+    )
+
     result = {
         "ttft_timeout_seconds": _coerce_float(
-            cfg.get("ttft_timeout_seconds"),
+            raw_ttft,
             15.0,
-            "streaming.ttft_timeout_seconds",
+            ttft_field,
             local_warnings,
             strict_positive=True,
         ),
         "saturated_ttft_timeout_seconds": _coerce_float(
-            cfg.get("saturated_ttft_timeout_seconds"),
+            raw_sat_ttft,
             5.0,
-            "streaming.saturated_ttft_timeout_seconds",
+            sat_ttft_field,
             local_warnings,
             strict_positive=True,
         ),
+    }
+    if warnings is None:
+        for w in local_warnings:
+            logger.warning("config schema warning: %s", w)
+    return result
+
+
+def normalize_context_budget_config(
+    config_dict: dict[str, Any] | None,
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize ``execution.context_budget`` config section."""
+    local_warnings: list[str] = [] if warnings is None else warnings
+    exec_cfg = config_dict.get("execution") if isinstance(config_dict, dict) else None
+    raw = exec_cfg.get("context_budget") if isinstance(exec_cfg, dict) else None
+    if raw is not None and not isinstance(raw, dict):
+        local_warnings.append("execution.context_budget must be a dict; falling back to defaults")
+        raw = {}
+    cfg = raw or {}
+
+    raw_comp = cfg.get("compression")
+    if raw_comp is not None and not isinstance(raw_comp, dict):
+        local_warnings.append(
+            "execution.context_budget.compression must be a dict; falling back to defaults"
+        )
+        raw_comp = {}
+    comp_cfg = raw_comp or {}
+
+    max_cloud = _coerce_int(
+        cfg.get("max_cloud_input_tokens"),
+        24000,
+        "execution.context_budget.max_cloud_input_tokens",
+        local_warnings,
+        min_val=0,
+    )
+    max_local = _coerce_int(
+        cfg.get("max_local_input_tokens"),
+        0,
+        "execution.context_budget.max_local_input_tokens",
+        local_warnings,
+        min_val=0,
+    )
+    reserved_out = _coerce_int(
+        cfg.get("reserved_output_tokens"),
+        2048,
+        "execution.context_budget.reserved_output_tokens",
+        local_warnings,
+        min_val=0,
+    )
+
+    result = {
+        "enabled": _coerce_bool(
+            cfg.get("enabled"), True, "execution.context_budget.enabled", local_warnings
+        ),
+        "max_cloud_input_tokens": 24000 if max_cloud is None else max_cloud,
+        "max_local_input_tokens": 0 if max_local is None else max_local,
+        "reserved_output_tokens": 2048 if reserved_out is None else reserved_out,
+        "safety_margin_ratio": _coerce_float(
+            cfg.get("safety_margin_ratio"),
+            0.08,
+            "execution.context_budget.safety_margin_ratio",
+            local_warnings,
+            min_val=0.0,
+            max_val=0.85,
+        ),
+        "compression": {
+            "deduplicate_blocks": _coerce_bool(
+                comp_cfg.get("deduplicate_blocks"),
+                True,
+                "execution.context_budget.compression.deduplicate_blocks",
+                local_warnings,
+            ),
+            "ast_skeletonize_overflow": _coerce_bool(
+                comp_cfg.get("ast_skeletonize_overflow"),
+                True,
+                "execution.context_budget.compression.ast_skeletonize_overflow",
+                local_warnings,
+            ),
+            "compact_json_schemas": _coerce_bool(
+                comp_cfg.get("compact_json_schemas"),
+                True,
+                "execution.context_budget.compression.compact_json_schemas",
+                local_warnings,
+            ),
+            "fold_repeated_log_lines": _coerce_bool(
+                comp_cfg.get("fold_repeated_log_lines"),
+                True,
+                "execution.context_budget.compression.fold_repeated_log_lines",
+                local_warnings,
+            ),
+        },
+    }
+    if warnings is None:
+        for w in local_warnings:
+            logger.warning("config schema warning: %s", w)
+    return result
+
+
+def normalize_scorer_config(
+    config_dict: dict[str, Any] | None,
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize ``execution.scorer`` config section."""
+    local_warnings: list[str] = [] if warnings is None else warnings
+    exec_cfg = config_dict.get("execution") if isinstance(config_dict, dict) else None
+    raw = exec_cfg.get("scorer") if isinstance(exec_cfg, dict) else None
+    if raw is not None and not isinstance(raw, dict):
+        local_warnings.append("execution.scorer must be a dict; falling back to defaults")
+        raw = {}
+    cfg = raw or {}
+
+    max_repairs = _coerce_int(
+        cfg.get("max_local_micro_repairs"),
+        1,
+        "execution.scorer.max_local_micro_repairs",
+        local_warnings,
+        min_val=0,
+        max_val=3,
+    )
+
+    result = {
+        "enabled": _coerce_bool(
+            cfg.get("enabled"), True, "execution.scorer.enabled", local_warnings
+        ),
+        "min_accept_score": _coerce_float(
+            cfg.get("min_accept_score"),
+            0.70,
+            "execution.scorer.min_accept_score",
+            local_warnings,
+            min_val=0.0,
+            max_val=1.0,
+        ),
+        "validate_json_schema": _coerce_bool(
+            cfg.get("validate_json_schema"),
+            True,
+            "execution.scorer.validate_json_schema",
+            local_warnings,
+        ),
+        "validate_code_syntax": _coerce_bool(
+            cfg.get("validate_code_syntax"),
+            True,
+            "execution.scorer.validate_code_syntax",
+            local_warnings,
+        ),
+        "max_local_micro_repairs": 1 if max_repairs is None else max_repairs,
+    }
+    if warnings is None:
+        for w in local_warnings:
+            logger.warning("config schema warning: %s", w)
+    return result
+
+
+def normalize_resilience_config(
+    config_dict: dict[str, Any] | None,
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize ``resilience`` config section."""
+    local_warnings: list[str] = [] if warnings is None else warnings
+    raw = config_dict.get("resilience") if isinstance(config_dict, dict) else None
+    if raw is not None and not isinstance(raw, dict):
+        local_warnings.append("resilience must be a dict; falling back to defaults")
+        raw = {}
+    cfg = raw or {}
+
+    failure_threshold = _coerce_int(
+        cfg.get("failure_threshold"),
+        5,
+        "resilience.failure_threshold",
+        local_warnings,
+        min_val=1,
+        strict_positive=True,
+    )
+    warmup_retries = _coerce_int(
+        cfg.get("local_warmup_retry_count"),
+        1,
+        "resilience.local_warmup_retry_count",
+        local_warnings,
+        min_val=0,
+        max_val=5,
+    )
+
+    result = {
+        "failure_threshold": 5 if failure_threshold is None else failure_threshold,
+        "reset_timeout": _coerce_float(
+            cfg.get("reset_timeout"),
+            60.0,
+            "resilience.reset_timeout",
+            local_warnings,
+            strict_positive=True,
+        ),
+        "local_warmup_retry_count": 1 if warmup_retries is None else warmup_retries,
+        "local_warmup_backoff_s": _coerce_float(
+            cfg.get("local_warmup_backoff_s"),
+            1.5,
+            "resilience.local_warmup_backoff_s",
+            local_warnings,
+            min_val=0.05,
+            max_val=15.0,
+        ),
+        "inference_health_check": _coerce_bool(
+            cfg.get("inference_health_check"),
+            False,
+            "resilience.inference_health_check",
+            local_warnings,
+        ),
+    }
+    if warnings is None:
+        for w in local_warnings:
+            logger.warning("config schema warning: %s", w)
+    return result
+
+
+def normalize_system_guardrails_config(
+    config_dict: dict[str, Any] | None,
+    warnings: list[str] | None = None,
+) -> dict[str, Any]:
+    """Validate and normalize Phase 0 ``system`` execution guardrail parameters."""
+    local_warnings: list[str] = [] if warnings is None else warnings
+    raw = config_dict.get("system") if isinstance(config_dict, dict) else None
+    cfg = raw if isinstance(raw, dict) else {}
+
+    trace_tokens = _coerce_int(
+        cfg.get("monologue_max_trace_tokens"),
+        1024,
+        "system.monologue_max_trace_tokens",
+        local_warnings,
+        min_val=64,
+    )
+    digest_chars = _coerce_int(
+        cfg.get("broker_digest_max_chars"),
+        1200,
+        "system.broker_digest_max_chars",
+        local_warnings,
+        min_val=128,
+    )
+
+    result = {
+        "speculative_logprob_accept_threshold": _coerce_float(
+            cfg.get("speculative_logprob_accept_threshold"),
+            -0.35,
+            "system.speculative_logprob_accept_threshold",
+            local_warnings,
+            min_val=-10.0,
+            max_val=0.0,
+        ),
+        "monologue_max_trace_tokens": 1024 if trace_tokens is None else trace_tokens,
+        "broker_digest_max_chars": 1200 if digest_chars is None else digest_chars,
     }
     if warnings is None:
         for w in local_warnings:
@@ -354,6 +789,10 @@ def validate_v2_routing_config(config_dict: dict[str, Any] | None) -> RoutingCon
     normalize_routing_stack_config(config_dict, warnings=warnings)
     normalize_failover_projection_config(config_dict, warnings=warnings)
     normalize_streaming_config(config_dict, warnings=warnings)
+    normalize_context_budget_config(config_dict, warnings=warnings)
+    normalize_scorer_config(config_dict, warnings=warnings)
+    normalize_resilience_config(config_dict, warnings=warnings)
+    normalize_system_guardrails_config(config_dict, warnings=warnings)
     return RoutingConfigValidation(
         valid=(len(errors) == 0 and len(warnings) == 0),
         warnings=warnings,

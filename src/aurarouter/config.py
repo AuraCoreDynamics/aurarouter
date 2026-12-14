@@ -230,17 +230,87 @@ class ConfigLoader:
         return ["GENERAL"]
 
     def get_mcp_tool_allowed_data_categories(self, tool_name: str) -> list[str]:
-        """Return allowed data categories for a specific MCP tool."""
-        # Check mcp_servers configuration
-        mcp_servers = self.config.get("mcp_servers", {})
-        for server_name, server_cfg in mcp_servers.items():
-            # Tools might be explicitly mapped in the config, or we just rely on global tool tags under mcp_tools
-            # For simplicity, if mcp_tools is top level:
-            pass
-            
+        """Return allowed data categories for a specific MCP tool or catalog service.
+
+        Resolution priority:
+        1. ``mcp_tools.<tool_name>.allowed_data_categories``
+        2. ``mcp.tools.<tool_name>.allowed_data_categories``
+        3. ``mcp_servers.<server>.tools.<tool_name>.allowed_data_categories``
+           (or inheriting ``mcp_servers.<server>.allowed_data_categories``)
+        4. ``catalog.<service_or_tool>.allowed_data_categories``
+        """
+        if not tool_name:
+            return []
+
         mcp_tools = self.config.get("mcp_tools", {})
-        tool_cfg = mcp_tools.get(tool_name, {})
-        return tool_cfg.get("allowed_data_categories", [])
+        if isinstance(mcp_tools, dict):
+            tool_cfg = mcp_tools.get(tool_name)
+            if isinstance(tool_cfg, dict) and "allowed_data_categories" in tool_cfg:
+                cats = tool_cfg.get("allowed_data_categories")
+                return [str(c) for c in cats] if isinstance(cats, list) else []
+
+        mcp_section = self.config.get("mcp", {})
+        if isinstance(mcp_section, dict):
+            nested_tools = mcp_section.get("tools", {})
+            if isinstance(nested_tools, dict):
+                nested_cfg = nested_tools.get(tool_name)
+                if isinstance(nested_cfg, dict) and "allowed_data_categories" in nested_cfg:
+                    cats = nested_cfg.get("allowed_data_categories")
+                    return [str(c) for c in cats] if isinstance(cats, list) else []
+
+        mcp_servers = self.config.get("mcp_servers", {})
+        if isinstance(mcp_servers, dict):
+            for server_name, server_cfg in mcp_servers.items():
+                if not isinstance(server_cfg, dict):
+                    continue
+                bare_tool = tool_name
+                has_server_prefix = False
+                for sep in (".", "/", ":"):
+                    prefix = f"{server_name}{sep}"
+                    if tool_name.startswith(prefix):
+                        bare_tool = tool_name[len(prefix):]
+                        has_server_prefix = True
+                        break
+
+                srv_tools = server_cfg.get("tools")
+                if isinstance(srv_tools, dict):
+                    for candidate in (tool_name, bare_tool):
+                        t_entry = srv_tools.get(candidate)
+                        if isinstance(t_entry, dict) and "allowed_data_categories" in t_entry:
+                            cats = t_entry.get("allowed_data_categories")
+                            return [str(c) for c in cats] if isinstance(cats, list) else []
+                    if (
+                        tool_name in srv_tools or bare_tool in srv_tools
+                    ) and "allowed_data_categories" in server_cfg:
+                        cats = server_cfg.get("allowed_data_categories")
+                        return [str(c) for c in cats] if isinstance(cats, list) else []
+                elif isinstance(srv_tools, list) and (
+                    tool_name in srv_tools or bare_tool in srv_tools
+                ):
+                    if "allowed_data_categories" in server_cfg:
+                        cats = server_cfg.get("allowed_data_categories")
+                        return [str(c) for c in cats] if isinstance(cats, list) else []
+
+                if (
+                    tool_name == server_name or has_server_prefix
+                ) and "allowed_data_categories" in server_cfg:
+                    cats = server_cfg.get("allowed_data_categories")
+                    return [str(c) for c in cats] if isinstance(cats, list) else []
+
+        catalog = self.config.get("catalog", {})
+        if isinstance(catalog, dict):
+            direct_entry = catalog.get(tool_name)
+            if isinstance(direct_entry, dict) and "allowed_data_categories" in direct_entry:
+                cats = direct_entry.get("allowed_data_categories")
+                return [str(c) for c in cats] if isinstance(cats, list) else []
+            for srv_id, srv_entry in catalog.items():
+                if not isinstance(srv_entry, dict) or "allowed_data_categories" not in srv_entry:
+                    continue
+                if any(tool_name.startswith(f"{srv_id}{sep}") for sep in (".", "/", ":")):
+                    cats = srv_entry.get("allowed_data_categories")
+                    return [str(c) for c in cats] if isinstance(cats, list) else []
+
+        return []
 
     def get_all_model_ids(self) -> list[str]:
         """Return all configured model IDs."""
@@ -308,6 +378,28 @@ class ConfigLoader:
     def get_max_review_iterations(self) -> int:
         """Return max_review_iterations from execution config, default 3."""
         return self.config.get("execution", {}).get("max_review_iterations", 3)
+
+    def get_max_plan_steps(self) -> int:
+        """Return max_plan_steps from execution config (clamped >= 1, default 5)."""
+        exec_cfg = self.config.get("execution", {})
+        raw = exec_cfg.get("max_plan_steps", 5) if isinstance(exec_cfg, dict) else 5
+        if isinstance(raw, bool):
+            return 5
+        try:
+            return max(1, int(raw))
+        except (TypeError, ValueError):
+            return 5
+
+    def get_max_session_continuations(self) -> int:
+        """Return max_session_continuations from execution config (clamped [0, 10], default 2)."""
+        exec_cfg = self.config.get("execution", {})
+        raw = exec_cfg.get("max_session_continuations", 2) if isinstance(exec_cfg, dict) else 2
+        if isinstance(raw, bool):
+            return 2
+        try:
+            return max(0, min(10, int(raw)))
+        except (TypeError, ValueError):
+            return 2
 
     def get_broadcast_timeout(self) -> float:
         """Return broker broadcast timeout from execution config, default 10.0."""
@@ -460,6 +552,13 @@ class ConfigLoader:
         out = model_cfg.get("cost_per_1m_output")
         return (inp, out)
 
+    def get_model_cache_pricing(self, model_id: str) -> tuple[float | None, float | None]:
+        """Return asymmetric prompt-cache pricing as (cache_read_per_million, cache_write_per_million)."""
+        model_cfg = self.get_model_config(model_id)
+        cache_read = model_cfg.get("cost_per_1m_cache_read")
+        cache_write = model_cfg.get("cost_per_1m_cache_write")
+        return (cache_read, cache_write)
+
     def get_privacy_config(self) -> dict:
         """Return privacy config from savings."""
         return self.config.get("savings", {}).get("privacy", {})
@@ -537,14 +636,36 @@ class ConfigLoader:
           enabled: false
           confidence_threshold: 0.85
           analyzers: ["onnx-vector", "edge-complexity", "slm-intent"]
+          keyword_fastpath_enabled: true
+          slm_escalation_max_tokens: 256
         """
         defaults: dict = {
             "enabled": False,
             "confidence_threshold": 0.85,
             "analyzers": ["onnx-vector", "edge-complexity", "slm-intent"],
+            "keyword_fastpath_enabled": True,
+            "slm_escalation_max_tokens": 256,
         }
-        cfg = self.config.get("system", {}).get("analyzer_pipeline", {})
+        sys_cfg = self.config.get("system", {})
+        cfg = sys_cfg.get("analyzer_pipeline", {}) if isinstance(sys_cfg, dict) else {}
+        if not isinstance(cfg, dict):
+            cfg = {}
         return {**defaults, **cfg}
+
+    def is_analyzer_pipeline_enabled(self) -> bool:
+        """Return True when the local-first analyzer pipeline should run.
+
+        Honors explicit ``system.analyzer_pipeline.enabled`` if present; otherwise
+        defaults to ``True`` when ``system.active_analyzer`` is configured.
+        """
+        sys_cfg = self.config.get("system", {})
+        if not isinstance(sys_cfg, dict):
+            return False
+        pipe_cfg = sys_cfg.get("analyzer_pipeline")
+        if isinstance(pipe_cfg, dict) and "enabled" in pipe_cfg:
+            val = pipe_cfg["enabled"]
+            return val if isinstance(val, bool) else bool(val)
+        return bool(sys_cfg.get("active_analyzer"))
 
     def get_complexity_scorer_config(self) -> dict:
         """Return edge_complexity sub-section of system.analyzer_pipeline.
@@ -564,15 +685,27 @@ class ConfigLoader:
 
         Defaults: reference_cloud_model='claude-3-5-haiku',
                   reference_cloud_provider='anthropic',
-                  assumed_output_tokens=200.
+                  assumed_output_tokens=200,
+                  strict_local_only=False.
         """
         defaults: dict = {
             "reference_cloud_model": "claude-3-5-haiku",
             "reference_cloud_provider": "anthropic",
             "assumed_output_tokens": 200,
+            "strict_local_only": False,
         }
-        cfg = self.config.get("savings", {}).get("hard_route", {})
-        return {**defaults, **cfg}
+        pipe_hr = (
+            self.config.get("system", {})
+            .get("analyzer_pipeline", {})
+            .get("hard_route", {})
+        )
+        savings_hr = self.config.get("savings", {}).get("hard_route", {})
+        merged = dict(defaults)
+        if isinstance(pipe_hr, dict):
+            merged.update(pipe_hr)
+        if isinstance(savings_hr, dict):
+            merged.update(savings_hr)
+        return merged
 
     def is_rag_enrichment_enabled(self) -> bool:
         """Check system.rag_enrichment flag (default False)."""
@@ -619,6 +752,39 @@ class ConfigLoader:
     def get_mcp_tools_config(self) -> dict:
         """Return the full mcp.tools config section."""
         return self.config.get("mcp", {}).get("tools", {})
+
+    def get_mcp_profile(self) -> str:
+        """Return active MCP tool-registration profile ('routing_only', 'standard', or 'full')."""
+        valid_profiles = {"routing_only", "standard", "full"}
+        env_profile = os.environ.get("AURAROUTER_MCP_PROFILE", "").strip().lower()
+        if env_profile in valid_profiles:
+            return env_profile
+        mcp_cfg = self.config.get("mcp", {})
+        raw = mcp_cfg.get("profile", "full") if isinstance(mcp_cfg, dict) else "full"
+        candidate = str(raw).strip().lower() if isinstance(raw, str) else "full"
+        return candidate if candidate in valid_profiles else "full"
+
+    def is_mcp_compact_descriptions_enabled(self) -> bool:
+        """Whether compact single-line MCP tool descriptions are enabled (default False)."""
+        mcp_cfg = self.config.get("mcp", {})
+        if not isinstance(mcp_cfg, dict):
+            return False
+        val = mcp_cfg.get("compact_descriptions", False)
+        return val if isinstance(val, bool) else False
+
+    def get_intent_allowed_mcp_tools(self, intent: str) -> list[str] | None:
+        """Return intent-scoped MCP tool allowlist from ``mcp.intent_tool_bindings``, if set."""
+        if not intent:
+            return None
+        mcp_cfg = self.config.get("mcp", {})
+        bindings = mcp_cfg.get("intent_tool_bindings") if isinstance(mcp_cfg, dict) else None
+        if not isinstance(bindings, dict):
+            return None
+        for key in (intent, intent.upper(), intent.lower()):
+            if key in bindings:
+                val = bindings[key]
+                return [str(t) for t in val] if isinstance(val, list) else None
+        return None
 
     # ------------------------------------------------------------------
     # Semantic verbs config
@@ -944,4 +1110,28 @@ class ConfigLoader:
         from aurarouter.routing_schema import normalize_streaming_config
 
         return normalize_streaming_config(self.config)
+
+    def get_context_budget_config(self) -> dict:
+        """Return validated ``execution.context_budget`` configuration with Phase 0 defaults."""
+        from aurarouter.routing_schema import normalize_context_budget_config
+
+        return normalize_context_budget_config(self.config)
+
+    def get_scorer_config(self) -> dict:
+        """Return validated ``execution.scorer`` configuration with Phase 0 defaults."""
+        from aurarouter.routing_schema import normalize_scorer_config
+
+        return normalize_scorer_config(self.config)
+
+    def get_resilience_config(self) -> dict:
+        """Return validated ``resilience`` configuration with Phase 0 defaults."""
+        from aurarouter.routing_schema import normalize_resilience_config
+
+        return normalize_resilience_config(self.config)
+
+    def get_system_guardrails_config(self) -> dict:
+        """Return validated ``system`` execution guardrail parameters."""
+        from aurarouter.routing_schema import normalize_system_guardrails_config
+
+        return normalize_system_guardrails_config(self.config)
 

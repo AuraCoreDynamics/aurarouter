@@ -8,19 +8,38 @@ Falls back to no-op when the SDK is not installed (standalone mode).
 import collections
 import json
 import logging
+import math
 import uuid
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Dict, Mapping, Optional
+
+from .context_ref import ContextRef
 
 logger = logging.getLogger(__name__)
 
 # Guard SDK imports for standalone mode
 _HAS_SDK = False
+AsyncEventClient: Any = None
+AuraEventDto: Any = None
 try:
-    from auragrid import AsyncEventClient, AuraEventDto
+    from auragrid import AsyncEventClient as _SdkAsyncEventClient, AuraEventDto as _SdkAuraEventDto
+
+    AsyncEventClient = _SdkAsyncEventClient
+    AuraEventDto = _SdkAuraEventDto
     _HAS_SDK = True
 except ImportError:
-    AsyncEventClient = None  # type: ignore[assignment,misc]
-    AuraEventDto = None  # type: ignore[assignment,misc]
+    _HAS_SDK = False
+
+
+def compute_bounded_backoff(
+    base_interval: float,
+    consecutive_failures: int,
+    max_backoff: float = 120.0,
+) -> float:
+    """Compute exponential backoff with exponent capped at 10 to prevent DDIL integer overflow."""
+    safe_base = base_interval if (isinstance(base_interval, (int, float)) and math.isfinite(base_interval) and base_interval > 0) else 1.0
+    safe_max = max_backoff if (isinstance(max_backoff, (int, float)) and math.isfinite(max_backoff) and max_backoff > 0) else 120.0
+    exponent = min(10, max(0, int(consecutive_failures)))
+    return min(float(safe_max), float(safe_base) * float(2 ** exponent))
 
 
 class EventBridge:
@@ -141,6 +160,8 @@ class EventBridge:
         task: str,
         language: str = "python",
         context: Optional[Dict[str, Any]] = None,
+        *,
+        context_ref: Optional[Mapping[str, Any] | ContextRef] = None,
     ) -> Dict[str, Any]:
         """
         Create a routing request for publishing.
@@ -149,6 +170,7 @@ class EventBridge:
             task: Task description
             language: Target language
             context: Optional context data
+            context_ref: Optional compact ContextRef pointer to avoid WAL payload bloat
 
         Returns:
             Request payload ready for publishing
@@ -156,7 +178,7 @@ class EventBridge:
         request_id = str(uuid.uuid4())
         return_topic = f"{self.ROUTING_RESULTS_TOPIC_PREFIX}.{request_id}"
 
-        return {
+        payload: Dict[str, Any] = {
             "request_id": request_id,
             "task": task,
             "language": language,
@@ -164,6 +186,9 @@ class EventBridge:
             "return_topic": return_topic,
             "timestamp": self._get_timestamp(),
         }
+        if context_ref is not None:
+            payload["context_ref"] = ContextRef.from_mapping(context_ref).to_dict()
+        return payload
 
     @staticmethod
     def _get_timestamp() -> str:

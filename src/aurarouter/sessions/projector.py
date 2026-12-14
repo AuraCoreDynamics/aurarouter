@@ -77,11 +77,13 @@ class SessionProjector:
         active_turn_head_keep_ratio: float = 0.35,
         active_turn_tail_keep_ratio: float = 0.45,
         inject_failover_header: bool = True,
+        preserve_system_prefix: bool = False,
     ) -> None:
         self._safety_margin_ratio = safety_margin_ratio
         self._head_ratio = active_turn_head_keep_ratio
         self._tail_ratio = active_turn_tail_keep_ratio
         self._inject_failover_header = inject_failover_header
+        self._preserve_system_prefix = preserve_system_prefix
 
     def _elide_raw_body(self, text: str, max_tokens: int, model_id: str = "") -> tuple[str, int]:
         """Internal middle-out elider on plain text body (without trailing gist footer)."""
@@ -171,6 +173,7 @@ class SessionProjector:
         session: Session | None = None,
         failover_from: str | None = None,
         failover_reason: str = "",
+        preserve_system_prefix: bool | None = None,
     ) -> ProjectedPayload:
         """Project ``messages`` (or ``session``) into ``budget`` without mutating inputs."""
         if messages is None:
@@ -292,6 +295,11 @@ class SessionProjector:
 
         # --- Projection Required ---
         remaining = max_usable
+        use_preserve = (
+            self._preserve_system_prefix
+            if preserve_system_prefix is None
+            else preserve_system_prefix
+        )
         header_str = ""
         if self._inject_failover_header and failover_from:
             reason_tag = f" ({failover_reason})" if failover_reason else ""
@@ -301,10 +309,13 @@ class SessionProjector:
                 f"Prior turns condensed via pre-computed gists.]"
             )
 
-        # 1. Pin system prompt (+ failover header), capping at 35% of max_usable
-        effective_sys = (
-            f"{merged_system}\n\n{header_str}".strip() if merged_system or header_str else ""
-        )
+        # 1. Pin system prompt (keeping merged_system invariant when preserve_system_prefix=True)
+        if use_preserve:
+            effective_sys = merged_system
+        else:
+            effective_sys = (
+                f"{merged_system}\n\n{header_str}".strip() if merged_system or header_str else ""
+            )
         max_sys_budget = max(32, int(max_usable * 0.35))
         if effective_sys:
             eff_sys_tokens = _fast_estimate_tokens(effective_sys, model_id=target_model)
@@ -315,8 +326,13 @@ class SessionProjector:
             remaining -= eff_sys_tokens
 
         if not conv_turns:
+            empty_msgs: list[dict[str, str]] = []
+            if use_preserve and header_str:
+                empty_msgs.append(
+                    {"role": "system", "content": f"[Prior Context]\n{header_str}\n[End Prior Context]"}
+                )
             return ProjectedPayload(
-                messages=[],
+                messages=empty_msgs,
                 system_prompt=effective_sys,
                 estimated_input_tokens=max_usable - remaining,
                 was_projected=True,
@@ -365,6 +381,9 @@ class SessionProjector:
         switched_to_gists = active_truncated
 
         prior_frame_overhead = 10  # "[Prior Context]\n...\n[End Prior Context]"
+        if use_preserve and header_str:
+            header_tok = _fast_estimate_tokens(header_str, model_id=target_model) + 2
+            remaining = max(0, remaining - min(remaining, header_tok))
 
         for idx in range(active_idx - 1, -1, -1):
             _, is_tombstoned, gist_text, gist_tok_cached = _turn_meta(idx)
@@ -425,10 +444,15 @@ class SessionProjector:
         gisted_Reversed.reverse()
 
         projected_messages: list[dict[str, str]] = []
+        prior_lines: list[str] = []
+        if use_preserve and header_str:
+            prior_lines.append(header_str)
         if gisted_Reversed:
+            prior_lines.extend(f"- {g}" for g in gisted_Reversed)
+        if prior_lines:
             gist_block = (
                 "[Prior Context]\n"
-                + "\n".join(f"- {g}" for g in gisted_Reversed)
+                + "\n".join(prior_lines)
                 + "\n[End Prior Context]"
             )
             projected_messages.append({"role": "system", "content": gist_block})

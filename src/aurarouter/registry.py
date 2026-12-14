@@ -2,14 +2,44 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from enum import Enum
 import logging
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
     from aurarouter.providers.base import BaseProvider
+    from aurarouter.ratelimit.tracker import RateLimitTracker
 
 logger = logging.getLogger(__name__)
+
+
+class LocalModelState(str, Enum):
+    """Standalone fallback for ModelState when auragrid contracts are not installed."""
+
+    WARM = "warm"
+    COLD = "cold"
+    LOADING = "loading"
+    UNKNOWN = "unknown"
+
+
+@dataclass
+class LocalModelTelemetry:
+    """Standalone fallback telemetry record when auragrid contracts are not installed."""
+
+    model_id: str
+    provider_name: str
+    state: LocalModelState
+
+
+def _get_model_state_enum():
+    try:
+        from aurarouter.auragrid.contracts import ModelState
+
+        return ModelState
+    except ImportError:
+        return LocalModelState
 
 
 class RuntimeModelRegistry:
@@ -21,14 +51,26 @@ class RuntimeModelRegistry:
     Follows the IPC server daemon-thread pattern (see ``ipc.py``).
     """
 
-    def __init__(self, providers: dict[str, BaseProvider], poll_interval: float = 15.0):
+    def __init__(
+        self,
+        providers: dict[str, BaseProvider] | Callable[[], dict[str, BaseProvider]],
+        poll_interval: float = 15.0,
+        rate_tracker: RateLimitTracker | None = None,
+    ):
         self._providers = providers
         self._poll_interval = poll_interval
+        self._rate_tracker = rate_tracker
         self._telemetry: dict[str, object] = {}  # model_id -> ModelTelemetry
         self._lock = threading.Lock()
         self._running = False
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+
+    def _resolve_providers(self) -> dict[str, BaseProvider]:
+        if callable(self._providers):
+            resolved = self._providers()
+            return resolved if isinstance(resolved, dict) else {}
+        return self._providers
 
     # ------------------------------------------------------------------
     # Public query API
@@ -41,28 +83,23 @@ class RuntimeModelRegistry:
 
     def get_online_models(self) -> list[str]:
         """Return model_ids with state WARM or LOADING."""
-        try:
-            from aurarouter.auragrid.contracts import ModelState
-        except ImportError:
-            return []
+        state_enum = _get_model_state_enum()
+        online_values = {state_enum.WARM.value, state_enum.LOADING.value}
         with self._lock:
             return [
                 mid
                 for mid, t in self._telemetry.items()
                 if hasattr(t, "state")
-                and t.state in (ModelState.WARM, ModelState.LOADING)
+                and getattr(t.state, "value", t.state) in online_values
             ]
 
     def get_model_state(self, model_id: str):
         """Return current ModelState for a specific model, or UNKNOWN if not tracked."""
-        try:
-            from aurarouter.auragrid.contracts import ModelState
-        except ImportError:
-            return None
+        state_enum = _get_model_state_enum()
         with self._lock:
             t = self._telemetry.get(model_id)
             if t is None or not hasattr(t, "state"):
-                return ModelState.UNKNOWN
+                return state_enum.UNKNOWN
             return t.state
 
     # ------------------------------------------------------------------
@@ -103,27 +140,27 @@ class RuntimeModelRegistry:
             self._stop_event.wait(timeout=self._poll_interval)
 
     def _poll_once(self) -> None:
-        """Single poll cycle — query every provider for telemetry."""
+        """Single poll cycle — query every provider for telemetry and slot utilization."""
         try:
-            provider_items = list(self._providers.items())
+            providers_map = self._resolve_providers()
+            provider_items = list(providers_map.items())
         except (AttributeError, TypeError):
             return
         for name, provider in provider_items:
+            telemetry = None
             try:
-                if not hasattr(provider, "get_telemetry"):
-                    continue
-                telemetry = provider.get_telemetry()
-                if telemetry is None:
-                    continue
-                model_id = getattr(telemetry, "model_id", name)
-                with self._lock:
-                    self._telemetry[model_id] = telemetry
-                logger.debug(
-                    "Telemetry updated: %s -> %s",
-                    model_id,
-                    getattr(telemetry, "state", "unknown"),
-                )
-            except Exception as ex:  # noqa: F841
+                if hasattr(provider, "get_telemetry"):
+                    telemetry = provider.get_telemetry()
+                    if telemetry is not None:
+                        model_id = getattr(telemetry, "model_id", name)
+                        with self._lock:
+                            self._telemetry[model_id] = telemetry
+                        logger.debug(
+                            "Telemetry updated: %s -> %s",
+                            model_id,
+                            getattr(telemetry, "state", "unknown"),
+                        )
+            except Exception:
                 logger.debug("registry._poll_once_error", exc_info=True)
                 logger.debug(
                     "Telemetry poll failed for provider %s", name, exc_info=True
@@ -133,7 +170,7 @@ class RuntimeModelRegistry:
                 with self._lock:
                     if name not in self._telemetry:
                         try:
-                            from aurarouter.auragrid.contracts import ModelTelemetry, ModelState
+                            from aurarouter.auragrid.contracts import ModelState, ModelTelemetry
 
                             self._telemetry[name] = ModelTelemetry(
                                 model_id=name,
@@ -141,4 +178,37 @@ class RuntimeModelRegistry:
                                 state=ModelState.UNKNOWN,
                             )
                         except ImportError:
-                            pass
+                            self._telemetry[name] = LocalModelTelemetry(
+                                model_id=name,
+                                provider_name=name,
+                                state=LocalModelState.UNKNOWN,
+                            )
+
+            if self._rate_tracker is not None and hasattr(provider, "get_slot_telemetry"):
+                try:
+                    slot_snap = provider.get_slot_telemetry()
+                except Exception:
+                    logger.debug(
+                        "Slot telemetry poll failed for provider %s", name, exc_info=True
+                    )
+                    slot_snap = None
+                if slot_snap is not None:
+                    slot_model_id = (
+                        getattr(telemetry, "model_id", None)
+                        if telemetry is not None
+                        else None
+                    ) or getattr(provider, "model_name", None) or name
+                    if isinstance(slot_snap, dict):
+                        self._rate_tracker.record_slot_telemetry(
+                            model_id=slot_model_id,
+                            provider=name,
+                            slot_telemetry=slot_snap,
+                        )
+                    else:
+                        self._rate_tracker.record_slot_telemetry(
+                            model_id=slot_model_id,
+                            provider=name,
+                            slot_utilization=getattr(slot_snap, "slot_utilization", None),
+                            kv_cache_utilization=getattr(slot_snap, "kv_cache_utilization", None),
+                            requests_waiting=getattr(slot_snap, "requests_waiting", None),
+                        )

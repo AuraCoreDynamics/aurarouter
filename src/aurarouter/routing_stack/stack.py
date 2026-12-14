@@ -5,6 +5,7 @@ AuraRouter v0.6.0 (§4)
 
 from __future__ import annotations
 
+import math
 import random
 import threading
 import time
@@ -37,7 +38,14 @@ if TYPE_CHECKING:
     from aurarouter.circuit_breaker import CircuitBreakerRegistry
     from aurarouter.config import ConfigLoader
     from aurarouter.ratelimit.tracker import RateLimitTracker
+    from aurarouter.registry import RuntimeModelRegistry
     from aurarouter.savings.budget import BudgetManager
+
+
+def _clamp_exponent(val: Any) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+        return 1.0
+    return min(2.0, max(0.0, float(val)))
 
 
 class RoutingPolicyStack:
@@ -51,13 +59,25 @@ class RoutingPolicyStack:
         circuit_breakers: CircuitBreakerRegistry | None = None,
         budget_manager: BudgetManager | None = None,
         stack_config: dict[str, Any] | None = None,
+        runtime_registry: RuntimeModelRegistry | None = None,
+        rate_limits_enabled: bool | None = None,
     ) -> None:
         self._config = config
         self._posterior_cache = posterior_cache
         self._rate_tracker = rate_tracker
         self._cb_registry = circuit_breakers
         self._budget_manager = budget_manager
+        self._runtime_registry = runtime_registry
         cfg = stack_config or {}
+
+        if rate_limits_enabled is None:
+            if hasattr(config, "get_rate_limits_config"):
+                rl_cfg = config.get_rate_limits_config()
+                self._rate_limits_enabled = bool(rl_cfg.get("enabled", True))
+            else:
+                self._rate_limits_enabled = True
+        else:
+            self._rate_limits_enabled = bool(rate_limits_enabled)
 
         self._mode: str = str(cfg.get("mode", "off")).lower()
         self._bandit_enabled: bool = bool(cfg.get("bandit_enabled", True))
@@ -65,17 +85,28 @@ class RoutingPolicyStack:
         lambda_max = float(cfg.get("cost_lambda_max", 0.35))
         kappa = float(cfg.get("cost_elasticity_kappa", 0.32))
 
+        raw_exps = cfg.get("factor_exponents") if isinstance(cfg.get("factor_exponents"), dict) else {}
+        self._exp_capability = _clamp_exponent(raw_exps.get("capability", 1.0))
+        self._exp_headroom = _clamp_exponent(raw_exps.get("headroom", 1.0))
+        self._exp_health = _clamp_exponent(raw_exps.get("health", 1.0))
+        self._exp_cache = _clamp_exponent(raw_exps.get("cache", 1.0))
+
         # Stage 1 hard non-compensatory filters (evaluated in strict short-circuit order)
         self._hard_policy_filters = (
             SovereigntyFilter(config),
             CapabilityFilter(),
             BudgetCapFilter(budget_manager),
         )
-        self._availability_filter = AvailabilityFilter(circuit_breakers, rate_tracker)
+        self._availability_filter = AvailabilityFilter(
+            circuit_breakers,
+            rate_tracker,
+            runtime_registry=runtime_registry,
+            rate_limits_enabled=self._rate_limits_enabled,
+        )
 
         # Stage 2 factors
         self._bandit = CapabilityBanditFactor(posterior_cache)
-        self._headroom = HeadroomFactor(rate_tracker)
+        self._headroom = HeadroomFactor(rate_tracker, enabled=self._rate_limits_enabled)
         self._health = CircuitHealthFactor(circuit_breakers)
         self._cache_affinity = CacheAffinityFactor(enabled=self._cache_affinity_enabled)
         self._cost_penalty = ElasticCostPenalty(lambda_max=lambda_max, kappa=kappa)
@@ -183,18 +214,30 @@ class RoutingPolicyStack:
             else self._get_thread_rng()
         )
         now_wall = time.time()
+        est_out_tokens = ctx.effective_output_tokens()
+        prefix_ratio = ctx.clamped_cacheable_prefix_ratio()
 
+        # Evaluate f_cache before cost so warm-cache candidates receive cache_read_per_million discounts
+        cache_factors = [
+            self._cache_affinity.score(mid, mcfg, ctx, now_wall=now_wall)
+            for _, mid, mcfg in eligible
+        ]
         raw_costs = [
             ElasticCostPenalty.estimate_raw_cost_usd(
-                mid, mcfg, ctx.estimated_input_tokens, ctx.estimated_output_tokens
+                mid,
+                mcfg,
+                ctx.estimated_input_tokens,
+                est_out_tokens,
+                cache_warm=(f_cache.value > 1.0),
+                cacheable_prefix_ratio=prefix_ratio,
             )
-            for _, mid, mcfg in eligible
+            for (_, mid, mcfg), f_cache in zip(eligible, cache_factors)
         ]
         max_cost = max(raw_costs) if raw_costs else 0.0
         lam = self._cost_penalty.lambda_for_complexity(ctx.complexity_score)
 
         scored: list[CandidateScore] = []
-        for (orig_idx, mid, mcfg), raw_cost in zip(eligible, raw_costs):
+        for (orig_idx, mid, mcfg), f_cache, raw_cost in zip(eligible, cache_factors, raw_costs):
             if self._bandit_enabled:
                 f_q = self._bandit.score(mid, mcfg, ctx, rng)
             else:
@@ -205,16 +248,16 @@ class RoutingPolicyStack:
 
             f_headroom = self._headroom.score(mid, mcfg)
             f_health = self._health.score(mid, mcfg)
-            f_cache = self._cache_affinity.score(mid, mcfg, ctx, now_wall=now_wall)
             f_audit = self._audit.score(mid, mcfg)
             f_cost = self._cost_penalty.compute_penalty(
                 raw_cost, max_cost, ctx.complexity_score, lam=lam
             )
 
-            utility = (
-                f_q.value * f_headroom.value * f_health.value * f_cache.value * f_audit.value
-                - f_cost.value
-            )
+            u_q = max(1e-6, f_q.value) ** self._exp_capability
+            u_hr = max(1e-6, f_headroom.value) ** self._exp_headroom
+            u_hl = max(1e-6, f_health.value) ** self._exp_health
+            u_ca = max(1e-6, f_cache.value) ** self._exp_cache
+            utility = (u_q * u_hr * u_hl * u_ca * f_audit.value) - f_cost.value
             scored.append(
                 CandidateScore(
                     model_id=mid,

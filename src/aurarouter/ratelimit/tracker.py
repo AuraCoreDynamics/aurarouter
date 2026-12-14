@@ -4,9 +4,10 @@ AuraRouter v0.6.0 (§3.1, §3.3)
 """
 from __future__ import annotations
 
+import math
 import threading
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from aurarouter._logging import get_logger
 from aurarouter.ratelimit.gcra import TatCell
@@ -18,6 +19,9 @@ from aurarouter.ratelimit.models import (
     TokenLease,
 )
 from aurarouter.ratelimit.parsers import parse_rate_limit_headers
+
+if TYPE_CHECKING:
+    from aurarouter.ratelimit.state_store import CooldownStateStore
 
 logger = get_logger("AuraRouter.RateLimit")
 
@@ -91,15 +95,20 @@ class RateLimitTracker:
         replica_count: int = 1,
         default_warning_threshold: float = 0.80,
         enable_vegas: bool = True,
+        state_store: CooldownStateStore | None = None,
     ):
         self._replica_count = max(1, replica_count)
         self._default_warning_threshold = default_warning_threshold
         self._enable_vegas = enable_vegas
+        self._state_store = state_store
 
         self._lock = threading.Lock()
         self._limiters: dict[str, _ModelRateLimiter] = {}
         self._leases: dict[str, TokenLease] = {}
         self._quotas: dict[str, RateLimitQuota] = {}
+
+        if self._state_store is not None:
+            self.load_cooldowns()
 
     def _get_key(self, model_id: str, provider: str) -> str:
         """Resolve limiter key without collapsing distinct unconfigured models into one bucket."""
@@ -344,6 +353,9 @@ class RateLimitTracker:
                 admitted=lease.otpm_admitted,
             )
 
+        if self._state_store is not None:
+            self.save_cooldowns()
+
     def abort(self, lease: TokenLease) -> None:
         """Cancel an in-flight lease when the attempt fails before or during dispatch."""
         with self._lock:
@@ -430,30 +442,161 @@ class RateLimitTracker:
                     admitted=False,
                 )
 
-            if snapshot.retry_after_s:
+            had_retry_after = bool(snapshot.retry_after_s)
+            if had_retry_after:
                 limiter.rpm_cell.settle_error(0, snapshot.retry_after_s, snapshot.is_daily_quota, t_now, admitted=False)
                 limiter.itpm_cell.settle_error(0, snapshot.retry_after_s, snapshot.is_daily_quota, t_now, admitted=False)
                 limiter.otpm_cell.settle_error(0, snapshot.retry_after_s, snapshot.is_daily_quota, t_now, admitted=False)
+
+        if had_retry_after and self._state_store is not None:
+            self.save_cooldowns()
 
         return snapshot
 
     def record_slot_telemetry(
         self,
         model_id: str,
-        provider: str,
+        provider: str | dict[str, Any] | RateLimitSnapshot = "unknown",
         slot_utilization: float | None = None,
         kv_cache_utilization: float | None = None,
         requests_waiting: int | None = None,
+        *,
+        slot_telemetry: dict[str, Any] | RateLimitSnapshot | None = None,
+        busy_slots: int | None = None,
+        total_slots: int | None = None,
     ) -> None:
-        """Record passive local GPU or inference server slot telemetry."""
+        """Record passive local GPU or inference server slot telemetry.
+
+        Accepts either explicit ``slot_utilization`` or ``slot_telemetry`` /
+        ``busy_slots`` & ``total_slots`` (computing ``busy / max(1, total)``
+        clamped to ``[0.0, 1.0]``).
+        """
+        if isinstance(provider, (dict, RateLimitSnapshot)):
+            slot_telemetry = provider
+            eff_provider = (
+                str(slot_telemetry.get("provider", "unknown"))
+                if isinstance(slot_telemetry, dict)
+                else "unknown"
+            )
+        else:
+            eff_provider = provider or "unknown"
+
+        if isinstance(slot_telemetry, RateLimitSnapshot):
+            if slot_utilization is None:
+                slot_utilization = slot_telemetry.slot_utilization
+            if kv_cache_utilization is None:
+                kv_cache_utilization = slot_telemetry.kv_cache_utilization
+            if requests_waiting is None:
+                requests_waiting = slot_telemetry.requests_waiting
+        elif isinstance(slot_telemetry, dict):
+            if busy_slots is None:
+                busy_slots = slot_telemetry.get("busy_slots", slot_telemetry.get("busy"))
+            if total_slots is None:
+                total_slots = slot_telemetry.get("total_slots", slot_telemetry.get("total"))
+            if slot_utilization is None:
+                slot_utilization = slot_telemetry.get("slot_utilization")
+            if kv_cache_utilization is None:
+                kv_cache_utilization = slot_telemetry.get("kv_cache_utilization")
+            if requests_waiting is None:
+                requests_waiting = slot_telemetry.get("requests_waiting")
+
+        if slot_utilization is None and busy_slots is not None and total_slots is not None:
+            slot_utilization = float(busy_slots) / float(max(1, int(total_slots)))
+
+        if slot_utilization is not None:
+            if math.isfinite(slot_utilization):
+                slot_utilization = max(0.0, min(1.0, float(slot_utilization)))
+            else:
+                slot_utilization = None
+
+        if kv_cache_utilization is not None:
+            if math.isfinite(kv_cache_utilization):
+                kv_cache_utilization = max(0.0, min(1.0, float(kv_cache_utilization)))
+            else:
+                kv_cache_utilization = None
+
         with self._lock:
-            limiter = self._get_or_create_limiter(model_id, provider)
+            limiter = self._get_or_create_limiter(model_id, eff_provider)
             if slot_utilization is not None:
                 limiter.slot_utilization = slot_utilization
             if kv_cache_utilization is not None:
                 limiter.kv_cache_utilization = kv_cache_utilization
             if requests_waiting is not None:
-                limiter.requests_waiting = requests_waiting
+                limiter.requests_waiting = int(requests_waiting)
+
+    def get_slot_utilization(self, model_id: str, provider: str = "unknown") -> float | None:
+        """Return the latest recorded slot utilization in ``[0.0, 1.0]``, or None."""
+        limiter, _ = self._peek_limiter(model_id, provider)
+        if limiter is None:
+            return None
+        return limiter.slot_utilization
+
+    # ------------------------------------------------------------------
+    # Cooldown Persistence Integration
+    # ------------------------------------------------------------------
+
+    def export_cooldowns(self, t_now: float | None = None) -> dict[str, tuple[float, bool]]:
+        """Snapshot active cooldowns as ``{key: (remaining_s, is_daily)}``."""
+        curr = t_now if t_now is not None else time.monotonic()
+        out: dict[str, tuple[float, bool]] = {}
+        with self._lock:
+            for key, limiter in self._limiters.items():
+                max_rem = 0.0
+                any_daily = False
+                for cell in (limiter.rpm_cell, limiter.itpm_cell, limiter.otpm_cell):
+                    if cell.is_in_cooldown(curr):
+                        rem = max(0.0, cell._cooldown_until - curr)
+                        if rem > max_rem:
+                            max_rem = rem
+                        if cell._is_daily_cooldown:
+                            any_daily = True
+                if max_rem > 0.0 and math.isfinite(max_rem):
+                    out[key] = (max_rem, any_daily)
+        return out
+
+    def restore_cooldown(
+        self,
+        key_or_model: str,
+        remaining_s: float,
+        is_daily: bool = False,
+        provider: str | None = None,
+    ) -> None:
+        """Hydrate a persisted cooldown onto the matching limiter cells."""
+        if not math.isfinite(remaining_s) or remaining_s <= 0.0:
+            return
+        max_cap_s = 86400.0 if is_daily else 3600.0
+        bounded_s = min(max_cap_s, float(remaining_s))
+
+        if provider is not None:
+            prov, mid = provider, key_or_model
+        elif "::" in key_or_model:
+            prov, mid = key_or_model.split("::", 1)
+        else:
+            prov, mid = key_or_model, "*"
+
+        with self._lock:
+            limiter = self._get_or_create_limiter(mid, prov)
+            curr = time.monotonic()
+            deadline = curr + bounded_s
+            for cell in (limiter.rpm_cell, limiter.itpm_cell, limiter.otpm_cell):
+                cell._cooldown_until = max(cell._cooldown_until, deadline)
+                cell._tat = max(cell._tat, deadline)
+                cell._is_daily_cooldown = bool(cell._is_daily_cooldown or is_daily)
+
+    def save_cooldowns(self) -> None:
+        """Persist active cooldowns to the configured ``CooldownStateStore``."""
+        if self._state_store is None:
+            return
+        self._state_store.save_cooldowns(self.export_cooldowns())
+
+    def load_cooldowns(self) -> int:
+        """Hydrate active cooldowns from the configured ``CooldownStateStore``."""
+        if self._state_store is None:
+            return 0
+        cooldowns, _ = self._state_store.load_state()
+        for key, (remaining_s, is_daily) in cooldowns.items():
+            self.restore_cooldown(key, remaining_s, is_daily=is_daily)
+        return len(cooldowns)
 
     # ------------------------------------------------------------------
     # Query API

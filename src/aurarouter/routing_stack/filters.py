@@ -9,8 +9,10 @@ exhausted budget, or depleted rate/circuit state.
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Protocol
 
+from aurarouter.budgeter import resolve_effective_context_limit
 from aurarouter.ratelimit.models import RateState
 from aurarouter.routing_stack.context import CandidateEvalContext, FilterVerdict
 from aurarouter.savings.pricing import is_cloud_tier, resolve_canonical_vendor
@@ -19,6 +21,7 @@ if TYPE_CHECKING:
     from aurarouter.circuit_breaker import CircuitBreakerRegistry
     from aurarouter.config import ConfigLoader
     from aurarouter.ratelimit.tracker import RateLimitTracker
+    from aurarouter.registry import RuntimeModelRegistry
     from aurarouter.savings.budget import BudgetManager
 
 
@@ -116,7 +119,7 @@ class CapabilityFilter:
 
         # 3. Hard context fit check ONLY when failover projection is disabled
         if not ctx.failover_projection_enabled and ctx.estimated_input_tokens > 0:
-            ctx_limit = int(model_cfg.get("context_limit") or model_cfg.get("parameters", {}).get("n_ctx", 0) or 0)
+            ctx_limit = resolve_effective_context_limit(model_cfg)
             if ctx_limit > 0 and ctx.estimated_input_tokens > ctx_limit:
                 return FilterVerdict(
                     self.name,
@@ -185,7 +188,7 @@ class BudgetCapFilter:
 
 
 class AvailabilityFilter:
-    """Prunes candidates with an open CircuitBreaker or EXHAUSTED/DAILY_EXHAUSTED rate state."""
+    """Prunes candidates with an open CircuitBreaker, OFFLINE registry state, or EXHAUSTED rate state."""
 
     name = "AvailabilityFilter"
 
@@ -193,15 +196,33 @@ class AvailabilityFilter:
         self,
         circuit_breakers: CircuitBreakerRegistry | None,
         rate_tracker: RateLimitTracker | None,
+        runtime_registry: RuntimeModelRegistry | None = None,
+        rate_limits_enabled: bool = True,
     ) -> None:
         self._cb_registry = circuit_breakers
         self._rate_tracker = rate_tracker
+        self._runtime_registry = runtime_registry
+        self._rate_limits_enabled = bool(rate_limits_enabled)
 
     def evaluate(
         self, model_id: str, model_cfg: dict, ctx: CandidateEvalContext
     ) -> FilterVerdict:
         provider = str(model_cfg.get("provider", ""))
         vendor = resolve_canonical_vendor(model_id, model_cfg)
+
+        # 0. RuntimeModelRegistry OFFLINE gate (lock-free state check)
+        if self._runtime_registry is not None:
+            reg_state = self._runtime_registry.get_model_state(model_id)
+            state_val = str(getattr(reg_state, "value", reg_state)).lower()
+            if state_val == "offline":
+                return FilterVerdict(
+                    self.name,
+                    model_id,
+                    passed=False,
+                    reason=f"registry_offline:{model_id}",
+                    is_availability_gate=True,
+                    recovery_seconds=15.0,
+                )
 
         # 1. Lock-free CircuitBreaker inspection (checks both model_id and provider keys)
         if self._cb_registry is not None:
@@ -211,17 +232,19 @@ class AvailabilityFilter:
             if cb is not None:
                 state, _ = cb.peek_state()
                 if state == "open":
+                    rem_s = cb.remaining_reset_seconds()
+                    recovery = max(0.5, rem_s) if math.isfinite(rem_s) else 30.0
                     return FilterVerdict(
                         self.name,
                         model_id,
                         passed=False,
                         reason=f"circuit_open:{model_id}",
                         is_availability_gate=True,
-                        recovery_seconds=30.0,
+                        recovery_seconds=recovery,
                     )
 
-        # 2. Lock-free GCRA RateLimitTracker inspection
-        if self._rate_tracker is not None and (vendor or provider):
+        # 2. Lock-free GCRA RateLimitTracker inspection (bypassed when rate_limits_enabled=False)
+        if self._rate_limits_enabled and self._rate_tracker is not None and (vendor or provider):
             util = self._rate_tracker.peek_utilization(
                 model_id, vendor or provider, fallback_provider=provider
             )

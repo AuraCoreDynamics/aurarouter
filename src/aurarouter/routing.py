@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from aurarouter._logging import get_logger
+from aurarouter.budgeter import build_prefix_stable_prompt
 from aurarouter.semantic_verbs import resolve_synonym
 
 if TYPE_CHECKING:
@@ -58,6 +60,29 @@ def _default_vision_triage(task: str) -> TriageResult:
     return TriageResult(intent="VISION_EXTRACTION", complexity=5)
 
 
+_CODE_FENCE_STRIP_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+
+def _strip_json_fences(raw_text: str) -> str:
+    text = (raw_text or "").strip()
+    if text.startswith("```"):
+        text = _CODE_FENCE_STRIP_RE.sub("", text).strip()
+    return text
+
+
+def _resolve_max_plan_steps(fabric: ComputeFabric) -> int:
+    cfg = getattr(fabric, "config", None) or getattr(fabric, "_config", None)
+    fn = getattr(cfg, "get_max_plan_steps", None)
+    if callable(fn):
+        try:
+            val = fn()
+            if isinstance(val, int) and not isinstance(val, bool):
+                return max(1, val)
+        except Exception:
+            pass
+    return 5
+
+
 def analyze_intent(
     fabric: ComputeFabric,
     task: str,
@@ -68,63 +93,74 @@ def analyze_intent(
 ) -> TriageResult:
     """Classify a task and estimate complexity via the router role.
 
-    Returns a ``TriageResult`` with *intent* (one of the registered
-    intent names, e.g. ``DIRECT``, ``SIMPLE_CODE``,
-    ``COMPLEX_REASONING``, ``VISION_OCR``, ``VISION_EXTRACTION``,
-    or a custom analyzer-declared intent) and *complexity* (1\u201310, default 5).
-
-    If *intent_registry* is provided, the classifier prompt uses
-    dynamically built choices from the registry and the returned intent
-    is validated against registered intent names.
-
-    If *custom_verbs* is provided, the classifier prompt includes known
-    roles and synonyms for context, and the returned intent is normalised
-    via ``resolve_synonym``.
+    Uses static-first prompt ordering so role directives and intent options
+    form a deterministic cacheable prefix ahead of the dynamic task payload.
     """
-    # Build available-roles context for the classifier.
     roles_hint = ""
     if custom_verbs:
-        parts = [f"{role} (synonyms: {', '.join(syns)})" for role, syns in custom_verbs.items() if syns]
+        parts = [
+            f"{role} (synonyms: {', '.join(syns)})"
+            for role, syns in sorted(custom_verbs.items())
+            if syns
+        ]
         if parts:
-            roles_hint = "Available roles: " + "; ".join(parts) + "\n"
+            roles_hint = "Available roles: " + "; ".join(parts)
 
-    # Build intent choices -- dynamic when registry is available.
     if intent_registry:
         intent_choices_block = intent_registry.build_classifier_choices()
         intent_names = intent_registry.get_intent_names()
-        options_line = f"Options:\n{intent_choices_block}\n"
+        options_line = f"Options:\n{intent_choices_block}"
     else:
-        intent_names = ["DIRECT", "SIMPLE_CODE", "COMPLEX_REASONING", "VISION_OCR", "VISION_EXTRACTION"]
-        options_line = f'Options: {json.dumps(intent_names)}\n'
+        intent_names = [
+            "DIRECT",
+            "SIMPLE_CODE",
+            "COMPLEX_REASONING",
+            "VISION_OCR",
+            "VISION_EXTRACTION",
+        ]
+        options_line = f"Options: {json.dumps(intent_names)}"
 
-    image_hint = "\nNote: The request includes attached image(s) for multimodal vision analysis." if has_images else ""
-    context_hint = f'\nContext: "{context[:1000]}"' if context else ""
-    prompt = (
+    role_instruction = (
         "CLASSIFY intent.\n"
-        f'Task: "{task}"{context_hint}{image_hint}\n'
-        f"{options_line}"
-        f"{roles_hint}"
         'Return JSON: {"intent": "...", "complexity": 5}\n'
         "Where complexity is 1-10 (1=trivial, 10=very complex).\n"
         "Use DIRECT for simple questions, jokes, or single-turn tasks that don't require code or multi-step reasoning."
     )
+    static_ctx = "\n".join(part for part in (options_line.strip(), roles_hint.strip()) if part)
+    image_hint = (
+        "\nNote: The request includes attached image(s) for multimodal vision analysis."
+        if has_images
+        else ""
+    )
+    context_hint = f'\nContext: "{context[:1000]}"' if context else ""
+    dynamic_task = f'Task: "{task}"{context_hint}{image_hint}'
+
+    prompt, _ = build_prefix_stable_prompt(
+        role_instruction=role_instruction,
+        static_context=static_ctx,
+        dynamic_task=dynamic_task,
+    )
     res = fabric.execute("router", prompt, json_mode=True)
     try:
-        data = json.loads(res.text if res else "")
+        data = json.loads(_strip_json_fences(res.text if res else ""))
         raw_intent = data.get("intent", "DIRECT")
 
-        # Validate against registry or normalise through synonym resolution.
         if intent_registry:
             if raw_intent in intent_names:
                 intent = raw_intent
             else:
-                # Try synonym resolution as fallback, then validate again.
                 resolved = resolve_synonym(raw_intent, custom_verbs)
                 intent = resolved if resolved in intent_names else "DIRECT"
         else:
             intent = resolve_synonym(raw_intent, custom_verbs)
 
-        complexity = data.get("complexity", 1 if intent == "DIRECT" else 5)
+        default_cplx = 1 if intent == "DIRECT" else 5
+        raw_cplx = data.get("complexity", default_cplx)
+        if isinstance(raw_cplx, (int, float)) and not isinstance(raw_cplx, bool):
+            complexity = max(1, min(10, int(raw_cplx)))
+        else:
+            complexity = default_cplx
+
         if has_images and intent in ("DIRECT", "SIMPLE_CODE", "COMPLEX_REASONING"):
             orig_intent = intent
             triage_text = f"{task}\n{context}" if context else task
@@ -137,7 +173,7 @@ def analyze_intent(
             intent=intent,
             complexity=complexity,
         )
-    except Exception as ex:  # noqa: F841
+    except Exception:
         logger.debug("routing.analyze_intent_error", exc_info=True)
         if has_images:
             return _default_vision_triage(task)
@@ -147,23 +183,31 @@ def analyze_intent(
 def generate_plan(
     fabric: ComputeFabric, task: str, context: str
 ) -> list[str]:
-    """Ask the reasoning role to produce an ordered list of atomic steps."""
-    prompt = (
+    """Ask the reasoning role to produce a bounded ordered list of atomic steps."""
+    role_instruction = (
         "You are a Lead Software Architect.\n"
-        f"TASK: {task}\n"
-        f"CONTEXT: {context}\n\n"
         "Create a strictly sequential JSON list of atomic coding steps.\n"
         'Example: ["Create utils.py", "Implement class in utils.py", "Update main.py"]\n'
         "Return JSON List only."
+    )
+    static_ctx = f"CONTEXT: {context}" if context else ""
+    prompt, _ = build_prefix_stable_prompt(
+        role_instruction=role_instruction,
+        static_context=static_ctx,
+        dynamic_task=f"TASK: {task}",
     )
     res = fabric.execute("reasoning", prompt)
     if not res or not res.text:
         return [task]
 
-    clean = res.text.replace("```json", "").replace("```", "").strip()
+    clean = _strip_json_fences(res.text)
     try:
-        return json.loads(clean)
-    except Exception as ex:  # noqa: F841
+        parsed = json.loads(clean)
+        if isinstance(parsed, list) and parsed:
+            max_steps = _resolve_max_plan_steps(fabric)
+            return [str(step) for step in parsed[:max_steps]]
+        return [task]
+    except Exception:
         logger.debug("routing.generate_plan_error", exc_info=True)
         return [task]
 
@@ -197,16 +241,19 @@ def review_output(
                 correction_hints=[],
             )
 
-    review_prompt = (
+    role_instruction = (
         "You are a senior code reviewer. Assess the following output "
-        "against the original task.\n\n"
-        f"ORIGINAL TASK:\n{task}\n\n"
-        f"OUTPUT (iteration {iteration}):\n{output}\n\n"
+        "against the original task.\n"
         "Return JSON only:\n"
         '{"verdict": "PASS" or "FAIL", '
         '"feedback": "brief assessment", '
         '"correction_hints": ["actionable hint 1", ...]}\n'
         "If the output correctly addresses the task, verdict is PASS."
+    )
+    review_prompt, _ = build_prefix_stable_prompt(
+        role_instruction=role_instruction,
+        static_context=f"ORIGINAL TASK:\n{task}",
+        dynamic_task=f"OUTPUT (iteration {iteration}):\n{output}",
     )
     try:
         raw = (
@@ -220,7 +267,7 @@ def review_output(
                 feedback="Reviewer unavailable",
                 correction_hints=[],
             )
-        data = json.loads(raw.text)
+        data = json.loads(_strip_json_fences(raw.text))
         return ReviewResult.from_dict(data)
     except Exception as exc:
         logger.warning("Review failed (fail-open): %s", exc)
@@ -237,30 +284,28 @@ def generate_correction_plan(
     output: str,
     review: ReviewResult,
 ) -> list[str]:
-    """Generate a correction plan based on reviewer feedback.
-
-    Uses the reasoning role to produce a list of correction steps.
-    Falls back to a single re-execution step if planning fails.
-    """
+    """Generate a bounded correction plan based on reviewer feedback."""
     hints = "\n".join(f"- {h}" for h in review.correction_hints) or "No specific hints."
-    correction_prompt = (
+    role_instruction = (
         "You are a Lead Software Architect.\n"
-        f"ORIGINAL TASK:\n{task}\n\n"
-        f"PREVIOUS OUTPUT (rejected by reviewer):\n{output}\n\n"
-        f"REVIEWER FEEDBACK:\n{review.feedback}\n\n"
-        f"CORRECTION HINTS:\n{hints}\n\n"
         "Create a strictly sequential JSON list of atomic correction steps.\n"
         "Return JSON List only."
+    )
+    correction_prompt, _ = build_prefix_stable_prompt(
+        role_instruction=role_instruction,
+        static_context=f"ORIGINAL TASK:\n{task}",
+        prior_step_digest=f"PREVIOUS OUTPUT (rejected by reviewer):\n{output}",
+        dynamic_task=f"REVIEWER FEEDBACK:\n{review.feedback}\n\nCORRECTION HINTS:\n{hints}",
     )
     try:
         raw = fabric.execute("reasoning", correction_prompt, json_mode=True)
         if raw and raw.text:
-            steps = json.loads(raw.text)
+            steps = json.loads(_strip_json_fences(raw.text))
             if isinstance(steps, list) and steps:
-                return [str(s) for s in steps]
-    except Exception as ex:  # noqa: F841
+                max_steps = _resolve_max_plan_steps(fabric)
+                return [str(s) for s in steps[:max_steps]]
+    except Exception:
         logger.debug("routing.generate_correction_plan_error", exc_info=True)
-    # Fallback: single re-do step with feedback
     return [f"Redo: {task}. Reviewer feedback: {review.feedback}"]
 
 
@@ -347,48 +392,11 @@ def build_arbiter_prompt(
     collisions: list[tuple[AnalyzerBid, AnalyzerBid]],
     file_context: list[dict[str, str]] | None = None,
 ) -> str:
-    """Build a prompt for the reasoning role to resolve routing collisions.
-
-    The prompt includes the user request verbatim, formatted collision pairs
-    with analyzer IDs / confidence / claimed files, and an optional
-    WORKSPACE FILES section when *file_context* is provided.
-    """
-    sections: list[str] = []
-
-    sections.append(
+    """Build a static-first prompt for the reasoning role to resolve routing collisions."""
+    role_instruction = (
         "You are a routing arbiter. Two or more analyzers have claimed "
         "overlapping files with high confidence. Resolve the conflict by "
-        "producing a JSON execution plan.\n"
-    )
-
-    # User request verbatim
-    sections.append(f"USER REQUEST:\n{user_request}\n")
-
-    # Collision pairs
-    sections.append("COLLISIONS:")
-    for idx, (a, b) in enumerate(collisions, 1):
-        shared = sorted(set(a.claimed_files) & set(b.claimed_files))
-        sections.append(
-            f"  Collision {idx}:\n"
-            f"    Analyzer A: {a.analyzer_id} (confidence={a.confidence}, "
-            f"files={a.claimed_files})\n"
-            f"    Analyzer B: {b.analyzer_id} (confidence={b.confidence}, "
-            f"files={b.claimed_files})\n"
-            f"    Shared files: {shared}"
-        )
-    sections.append("")
-
-    # Optional workspace files section
-    if file_context:
-        sections.append("WORKSPACE FILES:")
-        for fc in file_context:
-            lang = fc.get("language", "")
-            lang_str = f" ({lang})" if lang else ""
-            sections.append(f"  - {fc['path']}{lang_str}")
-        sections.append("")
-
-    # Required response format
-    sections.append(
+        "producing a JSON execution plan.\n\n"
         "Return JSON only with this structure:\n"
         "{\n"
         '  "execution_order": [\n'
@@ -399,7 +407,34 @@ def build_arbiter_prompt(
         "}"
     )
 
-    return "\n".join(sections)
+    static_workspace = ""
+    if file_context:
+        ws_lines = ["WORKSPACE FILES:"]
+        for fc in file_context:
+            lang = fc.get("language", "")
+            lang_str = f" ({lang})" if lang else ""
+            ws_lines.append(f"  - {fc['path']}{lang_str}")
+        static_workspace = "\n".join(ws_lines)
+
+    collision_lines = ["COLLISIONS:"]
+    for idx, (a, b) in enumerate(collisions, 1):
+        shared = sorted(set(a.claimed_files) & set(b.claimed_files))
+        collision_lines.append(
+            f"  Collision {idx}:\n"
+            f"    Analyzer A: {a.analyzer_id} (confidence={a.confidence}, "
+            f"files={a.claimed_files})\n"
+            f"    Analyzer B: {b.analyzer_id} (confidence={b.confidence}, "
+            f"files={b.claimed_files})\n"
+            f"    Shared files: {shared}"
+        )
+
+    dynamic_section = f"USER REQUEST:\n{user_request}\n\n" + "\n".join(collision_lines)
+    prompt, _ = build_prefix_stable_prompt(
+        role_instruction=role_instruction,
+        static_context=static_workspace,
+        dynamic_task=dynamic_section,
+    )
+    return prompt
 
 
 def resolve_collisions(

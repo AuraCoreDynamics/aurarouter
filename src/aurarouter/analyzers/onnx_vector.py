@@ -13,6 +13,7 @@ TG2 — Pluggable Analyzer Pipeline Phase 6
 from __future__ import annotations
 
 import logging
+import re
 from typing import TYPE_CHECKING
 
 from aurarouter.analyzer_protocol import AnalysisResult
@@ -72,6 +73,7 @@ class ONNXVectorAnalyzer:
 
         # Session and matrices are initialized lazily on first analyze() call
         self._session = None          # onnxruntime.InferenceSession or None
+        self._input_names: set[str] = set()
         self._intent_matrix = None    # np.ndarray or None
         self._intent_names: list[str] = []
         self._vocab: dict[str, int] = {}
@@ -135,7 +137,8 @@ class ONNXVectorAnalyzer:
                 confidence = top1_sim
             else:
                 # Reduce confidence proportionally to margin deficit
-                confidence = top1_sim * (margin / self._margin_threshold)
+                confidence = top1_sim * (margin / max(self._margin_threshold, 1e-6))
+            confidence = max(0.0, min(1.0, float(confidence)))
 
             intent = self._intent_names[top1_idx]
 
@@ -205,7 +208,7 @@ class ONNXVectorAnalyzer:
 
         # Check onnxruntime availability
         try:
-            import onnxruntime as ort  # type: ignore[import-not-found]
+            import onnxruntime as ort
         except ImportError:
             if "onnxruntime" not in _WARNED_MISSING:
                 logger.warning(
@@ -235,6 +238,7 @@ class ONNXVectorAnalyzer:
                 self._model_path,
                 providers=["CPUExecutionProvider"],
             )
+            self._input_names = {inp.name for inp in self._session.get_inputs()}
             logger.info("ONNXVectorAnalyzer: loaded model from %s", self._model_path)
             # Load tokenizer vocabulary
             self._load_tokenizer()
@@ -281,7 +285,7 @@ class ONNXVectorAnalyzer:
         matrix = np.stack(embeddings, axis=0).astype(np.float32)
         # L2 normalize rows
         norms = np.linalg.norm(matrix, axis=1, keepdims=True)
-        norms = np.where(norms == 0, 1.0, norms)
+        norms = np.maximum(norms, 1e-9)
         self._intent_matrix = matrix / norms
         self._intent_names = [i.name for i in intents]
 
@@ -295,19 +299,17 @@ class ONNXVectorAnalyzer:
             import numpy as np
 
             input_ids, attention_mask = self._tokenize(text)
-            # Run ONNX inference
-            # Standard sentence-transformer input names
+            # Run ONNX inference using cached input names
+            feed: dict[str, object] = {"input_ids": input_ids}
+            if not self._input_names or "attention_mask" in self._input_names:
+                feed["attention_mask"] = attention_mask
+            if "token_type_ids" in self._input_names:
+                feed["token_type_ids"] = np.zeros_like(input_ids)
             try:
-                outputs = self._session.run(
-                    None,
-                    {
-                        "input_ids": input_ids,
-                        "attention_mask": attention_mask,
-                    },
-                )
-            except Exception as ex:  # noqa: F841
+                outputs = self._session.run(None, feed)
+            except Exception:
                 logger.debug("analyzers.onnx_vector._embed_error", exc_info=True)
-                # Try alternate input names (some ONNX exports differ)
+                # Try minimal input_ids-only fallback
                 outputs = self._session.run(None, {"input_ids": input_ids})
 
             # last_hidden_state: [batch, seq, hidden_dim]
@@ -319,31 +321,60 @@ class ONNXVectorAnalyzer:
             mean_pooled = summed / np.maximum(count, 1e-9)
             vec = mean_pooled[0]  # [hidden_dim]
             # L2 normalize
-            norm = np.linalg.norm(vec)
-            if norm > 0:
-                vec = vec / norm
+            norm = float(np.linalg.norm(vec))
+            vec = vec / max(norm, 1e-9)
             return vec.astype(np.float32)
         except Exception as exc:
             logger.debug("_embed failed: %s", exc)
             return None
 
+    def _wordpiece_tokenize(self, text: str) -> list[str]:
+        """Split punctuation and apply greedy WordPiece '##' matching against vocab."""
+        raw_tokens = re.findall(r"\w+|[^\w\s]", text.lower())
+        wp_tokens: list[str] = []
+        for word in raw_tokens:
+            if word in self._vocab:
+                wp_tokens.append(word)
+                continue
+            start = 0
+            sub_tokens: list[str] = []
+            is_bad = False
+            while start < len(word):
+                end = len(word)
+                cur_substr: str | None = None
+                while start < end:
+                    substr = word[start:end]
+                    if start > 0:
+                        substr = "##" + substr
+                    if substr in self._vocab:
+                        cur_substr = substr
+                        break
+                    end -= 1
+                if cur_substr is None:
+                    is_bad = True
+                    break
+                sub_tokens.append(cur_substr)
+                start = end
+            if is_bad:
+                wp_tokens.append("[UNK]")
+            else:
+                wp_tokens.extend(sub_tokens)
+        return wp_tokens
+
     def _tokenize(self, text: str):
         """Tokenize text to input_ids and attention_mask numpy arrays."""
         import numpy as np
 
-        # Simple whitespace tokenization with vocabulary lookup
-        # Falls back to character-level IDs if no vocabulary loaded
-        tokens = text.lower().split()[:self._max_sequence_length]
-
+        max_tokens = max(0, self._max_sequence_length - 2)
         if self._vocab:
-            # Map tokens → vocab IDs; unknown → UNK (0 or special token)
+            tokens = self._wordpiece_tokenize(text)[:max_tokens]
             unk_id = self._vocab.get("[UNK]", 0)
             cls_id = self._vocab.get("[CLS]", 101)
             sep_id = self._vocab.get("[SEP]", 102)
             ids = [cls_id] + [self._vocab.get(t, unk_id) for t in tokens] + [sep_id]
         else:
             # Fallback: use character ordinals (functional but not semantic)
-            ids = [ord(c) % 30522 for c in text[:self._max_sequence_length]]
+            ids = [ord(c) % 30522 for c in text[:self._max_sequence_length]] or [0]
 
         seq_len = len(ids)
         input_ids = np.array([ids], dtype=np.int64)                       # [1, seq]

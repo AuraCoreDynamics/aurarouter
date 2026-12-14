@@ -155,11 +155,16 @@ class IntentRegistry:
         """Build a formatted string of intent choices for the classifier prompt.
 
         Each intent is listed with its description so the LLM understands
-        what each classification means.
+        what each classification means.  Ordered deterministically with
+        built-in intents first, then alphabetically by name.
         """
+        ordered = sorted(
+            self._intents.values(),
+            key=lambda defn: (defn.source != "builtin", defn.name),
+        )
         lines: list[str] = []
-        for defn in self._intents.values():
-            lines.append(f'- {defn.name}: {defn.description}')
+        for defn in ordered:
+            lines.append(f"- {defn.name}: {defn.description}")
         return "\n".join(lines)
 
 

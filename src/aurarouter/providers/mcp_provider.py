@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import threading
 import time
 from collections.abc import AsyncIterator
@@ -24,11 +25,15 @@ from aurarouter.errors import (
 from aurarouter.mcp_client.client import GridMcpClient
 from aurarouter.providers.base import BaseProvider
 from aurarouter.providers.protocol import (
+    CACHE_CREATION_TOKENS_KEY,
+    CACHED_INPUT_TOKENS_KEY,
     ERROR_TYPE_CONTEXT_LENGTH,
     ERROR_TYPE_KEY,
     ERROR_TYPE_RATE_LIMIT,
     ERROR_TYPE_TRANSIENT,
+    PROMPT_CACHE_KEY_ARG,
     RATE_LIMIT_ENVELOPE_KEY,
+    REASONING_TOKENS_KEY,
     TOOL_GENERATE,
     TOOL_GENERATE_WITH_HISTORY,
     TOOL_HEALTH_CHECK,
@@ -41,6 +46,29 @@ from aurarouter.ratelimit.parsers import parse_rate_limit_headers
 from aurarouter.savings.models import GenerateResult
 
 logger = get_logger("AuraRouter.McpProvider")
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    if isinstance(val, float) and not math.isfinite(val):
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _safe_nonneg_float(val: Any, fallback: float) -> float:
+    if val is None or isinstance(val, bool):
+        return max(0.0, float(fallback))
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return max(0.0, float(fallback))
+    if not math.isfinite(num):
+        return max(0.0, float(fallback))
+    return max(0.0, num)
 
 
 def _has_snapshot_data(snap: RateLimitSnapshot | None) -> bool:
@@ -104,6 +132,8 @@ class McpProvider(BaseProvider):
             timeout=self._timeout,
         )
         self._remote_capabilities: set[str] = set()
+        self._tool_schemas: dict[str, dict[str, Any]] = {}
+        self._supports_prompt_cache_key: bool | None = None
         self._validated = False
         self._validation_lock = threading.Lock()
 
@@ -134,6 +164,23 @@ class McpProvider(BaseProvider):
                 )
 
             self._remote_capabilities = self._client.get_capabilities()
+            self._tool_schemas = {}
+            supports_cache_key: bool | None = None
+            for t in tools:
+                if not isinstance(t, dict):
+                    continue
+                tname = str(t.get("name") or "")
+                schema = t.get("inputSchema")
+                if tname and isinstance(schema, dict):
+                    self._tool_schemas[tname] = schema
+                    if tname in (TOOL_GENERATE, TOOL_GENERATE_WITH_HISTORY):
+                        props = schema.get("properties")
+                        if isinstance(props, dict):
+                            if PROMPT_CACHE_KEY_ARG in props:
+                                supports_cache_key = True
+                            elif supports_cache_key is None:
+                                supports_cache_key = False
+            self._supports_prompt_cache_key = supports_cache_key
             self._validated = True
 
     # ------------------------------------------------------------------
@@ -207,6 +254,28 @@ class McpProvider(BaseProvider):
     # BaseProvider interface
     # ------------------------------------------------------------------
 
+    def _call_tool_with_cache_key_fallback(
+        self, tool_name: str, kwargs: dict[str, Any], prompt_cache_key: str
+    ) -> Any:
+        """Forward prompt_cache_key when supported, caching negative capability on legacy servers."""
+        if prompt_cache_key and self._supports_prompt_cache_key is not False:
+            with_key = dict(kwargs)
+            with_key[PROMPT_CACHE_KEY_ARG] = prompt_cache_key
+            try:
+                return self._client.call_tool(tool_name, **with_key)
+            except Exception as exc:
+                msg = str(exc).lower()
+                if (
+                    isinstance(exc, TypeError)
+                    or PROMPT_CACHE_KEY_ARG in msg
+                    or "unexpected keyword" in msg
+                    or "unknown parameter" in msg
+                ):
+                    self._supports_prompt_cache_key = False
+                else:
+                    raise
+        return self._client.call_tool(tool_name, **kwargs)
+
     def generate(
         self,
         prompt: str,
@@ -214,10 +283,15 @@ class McpProvider(BaseProvider):
         response_schema: dict | None = None,
         return_tokens: bool = False,
         images: list[dict] | None = None,
+        prompt_cache_key: str = "",
     ) -> str:
         """Single-shot generation via ``provider.generate``."""
         return self.generate_with_usage(
-            prompt, json_mode=json_mode, response_schema=response_schema, images=images
+            prompt,
+            json_mode=json_mode,
+            response_schema=response_schema,
+            images=images,
+            prompt_cache_key=prompt_cache_key,
         ).text
 
     def _generate_with_usage_detail(
@@ -226,6 +300,7 @@ class McpProvider(BaseProvider):
         json_mode: bool = False,
         response_schema: dict | None = None,
         images: list[dict] | None = None,
+        prompt_cache_key: str = "",
     ) -> tuple[GenerateResult, bool]:
         """Internal helper returning ``(GenerateResult, has_explicit_ttft)``."""
         self._ensure_connected()
@@ -241,7 +316,9 @@ class McpProvider(BaseProvider):
             kwargs["images"] = images
 
         t0 = time.monotonic()
-        raw_result = self._client.call_tool(TOOL_GENERATE, **kwargs)
+        raw_result = self._call_tool_with_cache_key_fallback(
+            TOOL_GENERATE, kwargs, prompt_cache_key
+        )
         elapsed = time.monotonic() - t0
         result = self._unwrap_mcp_payload(raw_result)
 
@@ -253,13 +330,16 @@ class McpProvider(BaseProvider):
             return (
                 GenerateResult(
                     text=result.get("text", ""),
-                    input_tokens=result.get("input_tokens", 0),
-                    output_tokens=result.get("output_tokens", 0),
+                    input_tokens=_safe_nonneg_int(result.get("input_tokens", 0)),
+                    output_tokens=_safe_nonneg_int(result.get("output_tokens", 0)),
                     model_id=result.get("model_id", self._model_name),
                     provider="mcp",
-                    context_limit=result.get("context_limit", 0),
+                    context_limit=_safe_nonneg_int(result.get("context_limit", 0)),
                     rate_limit=snapshot,
-                    ttft_s=float(ttft) if has_explicit_ttft else elapsed,
+                    ttft_s=_safe_nonneg_float(ttft, elapsed) if has_explicit_ttft else max(0.0, elapsed),
+                    cached_input_tokens=_safe_nonneg_int(result.get(CACHED_INPUT_TOKENS_KEY, 0)),
+                    cache_creation_tokens=_safe_nonneg_int(result.get(CACHE_CREATION_TOKENS_KEY, 0)),
+                    reasoning_tokens=_safe_nonneg_int(result.get(REASONING_TOKENS_KEY, 0)),
                 ),
                 has_explicit_ttft,
             )
@@ -292,10 +372,15 @@ class McpProvider(BaseProvider):
         response_schema: dict | None = None,
         return_tokens: bool = False,
         images: list[dict] | None = None,
+        prompt_cache_key: str = "",
     ) -> GenerateResult:
         """Generate and return a :class:`GenerateResult` with usage and rate-limit metadata."""
         res, _ = self._generate_with_usage_detail(
-            prompt, json_mode=json_mode, response_schema=response_schema, images=images
+            prompt,
+            json_mode=json_mode,
+            response_schema=response_schema,
+            images=images,
+            prompt_cache_key=prompt_cache_key,
         )
         return res
 
@@ -306,6 +391,7 @@ class McpProvider(BaseProvider):
         json_mode: bool = False,
         return_tokens: bool = False,
         response_schema: dict | None = None,
+        prompt_cache_key: str = "",
     ) -> GenerateResult:
         """Multi-turn generation, delegating to remote if supported."""
         self._ensure_connected()
@@ -328,7 +414,9 @@ class McpProvider(BaseProvider):
             kwargs["response_schema"] = response_schema
 
         t0 = time.monotonic()
-        raw_result = self._client.call_tool(TOOL_GENERATE_WITH_HISTORY, **kwargs)
+        raw_result = self._call_tool_with_cache_key_fallback(
+            TOOL_GENERATE_WITH_HISTORY, kwargs, prompt_cache_key
+        )
         elapsed = time.monotonic() - t0
         result = self._unwrap_mcp_payload(raw_result)
 
@@ -338,14 +426,17 @@ class McpProvider(BaseProvider):
             ttft = result.get(TTFT_ENVELOPE_KEY)
             return GenerateResult(
                 text=result.get("text", ""),
-                input_tokens=result.get("input_tokens", 0),
-                output_tokens=result.get("output_tokens", 0),
+                input_tokens=_safe_nonneg_int(result.get("input_tokens", 0)),
+                output_tokens=_safe_nonneg_int(result.get("output_tokens", 0)),
                 model_id=result.get("model_id", self._model_name),
                 provider="mcp",
-                context_limit=result.get("context_limit", 0),
+                context_limit=_safe_nonneg_int(result.get("context_limit", 0)),
                 gist=result.get("gist"),
                 rate_limit=snapshot,
-                ttft_s=float(ttft) if ttft is not None else elapsed,
+                ttft_s=_safe_nonneg_float(ttft, elapsed) if ttft is not None else max(0.0, elapsed),
+                cached_input_tokens=_safe_nonneg_int(result.get(CACHED_INPUT_TOKENS_KEY, 0)),
+                cache_creation_tokens=_safe_nonneg_int(result.get(CACHE_CREATION_TOKENS_KEY, 0)),
+                reasoning_tokens=_safe_nonneg_int(result.get(REASONING_TOKENS_KEY, 0)),
             )
 
         return GenerateResult(
@@ -379,6 +470,9 @@ class McpProvider(BaseProvider):
             context_limit=res.context_limit,
             rate_limit=res.rate_limit,
             ttft_s=res.ttft_s if has_explicit_ttft else None,
+            cached_input_tokens=res.cached_input_tokens,
+            cache_creation_tokens=res.cache_creation_tokens,
+            reasoning_tokens=res.reasoning_tokens,
         )
         self._record_stream_result(stream_meta, simulated_stream=not has_explicit_ttft)
         yield res.text
@@ -403,6 +497,9 @@ class McpProvider(BaseProvider):
             context_limit=res.context_limit,
             rate_limit=res.rate_limit,
             ttft_s=res.ttft_s if has_explicit_ttft else None,
+            cached_input_tokens=res.cached_input_tokens,
+            cache_creation_tokens=res.cache_creation_tokens,
+            reasoning_tokens=res.reasoning_tokens,
         )
         self._record_stream_result(stream_meta, simulated_stream=not has_explicit_ttft)
         yield res.text
@@ -432,6 +529,9 @@ class McpProvider(BaseProvider):
             context_limit=res.context_limit,
             rate_limit=res.rate_limit,
             ttft_s=None,
+            cached_input_tokens=res.cached_input_tokens,
+            cache_creation_tokens=res.cache_creation_tokens,
+            reasoning_tokens=res.reasoning_tokens,
         )
         self._record_stream_result(stream_meta, simulated_stream=True)
         yield res.text
@@ -466,13 +566,23 @@ class McpProvider(BaseProvider):
         try:
             self._ensure_connected()
             if TOOL_HEALTH_CHECK in self._remote_capabilities:
-                result = self._client.call_tool(TOOL_HEALTH_CHECK)
-                if isinstance(result, dict) and result.get("healthy"):
-                    return ModelTelemetry(
-                        model_id=model_id,
-                        provider_name=self.__class__.__name__,
-                        state=ModelState.WARM,
+                raw_health = self._unwrap_mcp_payload(self._client.call_tool(TOOL_HEALTH_CHECK))
+                if isinstance(raw_health, str):
+                    try:
+                        raw_health = json.loads(raw_health)
+                    except json.JSONDecodeError:
+                        raw_health = None
+                if isinstance(raw_health, dict):
+                    is_healthy = (
+                        raw_health.get("healthy") is True
+                        or str(raw_health.get("status", "")).lower() == "healthy"
                     )
+                    if is_healthy:
+                        return ModelTelemetry(
+                            model_id=model_id,
+                            provider_name=self.__class__.__name__,
+                            state=ModelState.WARM,
+                        )
         except Exception:
             logger.debug("providers.mcp_provider.get_telemetry_error", exc_info=True)
         return ModelTelemetry(

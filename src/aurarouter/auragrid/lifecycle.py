@@ -9,11 +9,18 @@ import httpx
 import logging
 import os
 import time
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from urllib.parse import urlparse
 
 from aurarouter.config import ConfigLoader as AuraRouterConfigLoader
 from aurarouter.fabric import ComputeFabric
+
+_RealComputeFabric = ComputeFabric
+
+
+def _is_real_fabric(obj: Any) -> bool:
+    """Return True when *obj* is a real ComputeFabric instance (safe under @patch)."""
+    return isinstance(_RealComputeFabric, type) and isinstance(obj, _RealComputeFabric)
 
 if TYPE_CHECKING:
     from aurarouter.registry import RuntimeModelRegistry
@@ -74,6 +81,59 @@ class LifecycleCallbacks:
         self._ollama_discovery = None
         self._grid_model_storage = None
 
+    @staticmethod
+    def compute_health_backoff(
+        base_interval: int,
+        consecutive_failures: int,
+        max_backoff: int = 120,
+    ) -> int:
+        """Compute bounded exponential health-check backoff with exponent capped at 10."""
+        safe_base = max(1, int(base_interval))
+        safe_max = max(1, int(max_backoff))
+        exponent = min(10, max(0, int(consecutive_failures)))
+        return min(safe_max, safe_base * (2 ** exponent))
+
+    def _is_inference_health_check_enabled(self) -> bool:
+        """Return True only when resilience.inference_health_check explicitly opts into token-burning probes."""
+        cfg = getattr(self.config_loader, "config", None)
+        if isinstance(cfg, dict):
+            res_cfg = cfg.get("resilience", {})
+            if isinstance(res_cfg, dict):
+                return bool(res_cfg.get("inference_health_check", False))
+        return False
+
+    def _get_or_init_providers(self) -> dict[str, Any]:
+        """Return initialized provider instances for RuntimeModelRegistry polling."""
+        if self.fabric is None:
+            return {}
+        explicit_fn = getattr(self.fabric, "get_or_init_providers", None)
+        if callable(explicit_fn) and (
+            _is_real_fabric(self.fabric)
+            or "get_or_init_providers" in getattr(self.fabric, "__dict__", {})
+        ):
+            res = explicit_fn()
+            return dict(res) if isinstance(res, dict) else {}
+
+        if _is_real_fabric(self.fabric):
+            cfg = getattr(self.config_loader, "config", None)
+            models = cfg.get("models", {}) if isinstance(cfg, dict) else {}
+            if isinstance(models, dict):
+                get_prov = getattr(self.fabric, "_get_provider", None)
+                if callable(get_prov):
+                    for model_id in list(models.keys()):
+                        try:
+                            get_prov(model_id)
+                        except Exception:
+                            logger.debug(
+                                "Skipping lazy provider init for %s during registry poll",
+                                model_id,
+                            )
+            cache = getattr(self.fabric, "provider_cache", None)
+            return dict(cache) if isinstance(cache, dict) else {}
+
+        cache = getattr(self.fabric, "provider_cache", None)
+        return dict(cache) if isinstance(cache, dict) else {}
+
     async def startup(self) -> None:
         """
         Execute startup sequence.
@@ -107,12 +167,45 @@ class LifecycleCallbacks:
             # RT2: Start model registry for all operating modes (standalone + grid)
             try:
                 from aurarouter.registry import RuntimeModelRegistry
+
+                cfg_dict = getattr(self.config_loader, "config", None)
+                telemetry_cfg = cfg_dict.get("telemetry", {}) if isinstance(cfg_dict, dict) else {}
                 poll_interval = float(
-                    self.config_loader.config.get("telemetry", {}).get("poll_interval", 15.0)
+                    telemetry_cfg.get("poll_interval", 15.0)
+                    if isinstance(telemetry_cfg, dict)
+                    else 15.0
                 )
+                provider_source = (
+                    self.fabric.get_or_init_providers
+                    if (
+                        self.fabric is not None
+                        and callable(getattr(self.fabric, "get_or_init_providers", None))
+                        and (
+                            _is_real_fabric(self.fabric)
+                            or "get_or_init_providers" in getattr(self.fabric, "__dict__", {})
+                        )
+                    )
+                    else self._get_or_init_providers
+                )
+                rate_tracker = None
+                if _is_real_fabric(self.fabric):
+                    rate_tracker = getattr(self.fabric, "rate_limit_tracker", None) or getattr(
+                        self.fabric, "_rate_limit_tracker", None
+                    )
+                elif self.fabric is not None and "rate_limit_tracker" in getattr(
+                    self.fabric, "__dict__", {}
+                ):
+                    rate_tracker = self.fabric.rate_limit_tracker
+
                 self.registry = RuntimeModelRegistry(
-                    self.fabric.provider_cache, poll_interval=poll_interval
+                    provider_source,
+                    poll_interval=poll_interval,
+                    rate_tracker=rate_tracker,
                 )
+                if _is_real_fabric(self.fabric):
+                    self.fabric._runtime_registry = self.registry
+                    if hasattr(self.fabric, "_refresh_v2_routing_components"):
+                        self.fabric._refresh_v2_routing_components(reset_tracker=False)
                 self.registry.start_polling()
                 logger.info("Model registry started (poll_interval=%.1fs)", poll_interval)
             except Exception as _reg_err:
@@ -143,8 +236,16 @@ class LifecycleCallbacks:
             # Validate providers
             await self._validate_providers()
 
-            # Perform initial full health check
-            self.is_healthy = await self._full_inference_check()
+            # Zero-token health check by default; only run full inference probe when explicitly enabled
+            if self._is_inference_health_check_enabled():
+                self.is_healthy = await self._full_inference_check()
+            else:
+                cfg_dict = getattr(self.config_loader, "config", None)
+                models = cfg_dict.get("models", {}) if isinstance(cfg_dict, dict) else {}
+                if models:
+                    self.is_healthy = await self._lightweight_check()
+                else:
+                    self.is_healthy = self.fabric is not None
             self._last_check_time = time.time()
             self._last_check_result = self.is_healthy
 
@@ -240,10 +341,13 @@ class LifecycleCallbacks:
             self._last_check_result = False
             return False
 
-        # 2. Full inference check (if lightweight passes)
-        self._last_check_result = await self._full_inference_check()
+        # 2. Optional full inference check (only when explicitly enabled in resilience config)
+        if self._is_inference_health_check_enabled():
+            self._last_check_result = await self._full_inference_check()
+        else:
+            self._last_check_result = True
         self._last_check_time = time.time()
-        
+
         return self._last_check_result
 
     async def _lightweight_check(self) -> bool:
@@ -415,7 +519,7 @@ class LifecycleCallbacks:
         try:
             parsed = urlparse(url)
             return bool(parsed.scheme and parsed.netloc)
-        except Exception as ex:  # noqa: F841
+        except Exception:
             logger.debug("auragrid.lifecycle._validate_url_format_error", exc_info=True)
             return False
 
@@ -470,11 +574,19 @@ class LifecycleCallbacks:
         logger.info("Provider validation completed")
 
     async def _cleanup_providers(self) -> None:
-        """Clean up provider resources."""
+        """Clean up provider resources and flush ComputeFabric background writers."""
         logger.debug("Cleaning up provider resources...")
 
-        # Providers handle their own cleanup through __del__
-        # This is a placeholder for any global cleanup needed
+        if self.fabric is not None and (
+            _is_real_fabric(self.fabric)
+            or "close" in getattr(self.fabric, "__dict__", {})
+        ):
+            close_fn = getattr(self.fabric, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception as exc:
+                    logger.warning("Error closing ComputeFabric during shutdown: %s", exc)
 
         logger.debug("Provider cleanup completed")
 

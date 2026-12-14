@@ -1,0 +1,127 @@
+{
+  "contract_version": "1.0.0",
+  "sync_barrier": "BARRIER_WAVE1_PRIMITIVES_AND_PLUGINS",
+  "lead_repository": "aurarouter",
+  "protocol_tools": {
+    "required": [
+      "provider.generate",
+      "provider.list_models"
+    ],
+    "optional": [
+      "provider.generate_with_history",
+      "provider.health_check",
+      "provider.capabilities"
+    ]
+  },
+  "usage_envelope_schema": {
+    "text": {"type": "str", "required": true},
+    "model_id": {"type": "str", "required": true},
+    "input_tokens": {"type": "int", "default": 0, "min": 0},
+    "output_tokens": {"type": "int", "default": 0, "min": 0},
+    "cached_input_tokens": {"type": "int", "default": 0, "min": 0},
+    "cache_creation_tokens": {"type": "int", "default": 0, "min": 0},
+    "reasoning_tokens": {"type": "int", "default": 0, "min": 0},
+    "context_limit": {"type": "int", "default": 0, "min": 0},
+    "ttft_s": {"type": "float", "default": 0.0, "min": 0.0},
+    "rate_limit": {"type": "dict", "required": false}
+  },
+  "error_envelope_types": [
+    "rate_limit_exceeded",
+    "context_length_exceeded",
+    "provider_transient_error"
+  ],
+  "plugins": {
+    "aurarouter-claude": {
+      "tools_exposed": [
+        "provider.generate",
+        "provider.list_models",
+        "provider.generate_with_history",
+        "provider.health_check",
+        "provider.capabilities"
+      ],
+      "response_keys": [
+        "text",
+        "model_id",
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+        "cache_creation_tokens",
+        "context_limit",
+        "ttft_s"
+      ],
+      "optional_response_keys": ["rate_limit"],
+      "health_check_keys": ["healthy", "provider", "message"],
+      "lazy_server_init": true,
+      "prefix_cache_mechanism": "ephemeral_cache_control_4096_chars"
+    },
+    "aurarouter-gemini": {
+      "tools_exposed": [
+        "provider.generate",
+        "provider.list_models",
+        "provider.generate_with_history",
+        "provider.health_check",
+        "provider.capabilities"
+      ],
+      "response_keys": [
+        "text",
+        "model_id",
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+        "reasoning_tokens",
+        "context_limit",
+        "ttft_s"
+      ],
+      "optional_response_keys": ["rate_limit"],
+      "health_check_keys": ["healthy", "provider", "message"],
+      "lazy_server_init": true,
+      "prefix_cache_mechanism": "native_system_instruction_and_role_coalescing"
+    },
+    "aurarouter-openai": {
+      "tools_exposed": [
+        "provider.generate",
+        "provider.generate_with_history",
+        "provider.list_models",
+        "provider.health_check",
+        "provider.capabilities"
+      ],
+      "response_keys": [
+        "text",
+        "model_id",
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+        "reasoning_tokens",
+        "context_limit",
+        "ttft_s"
+      ],
+      "optional_response_keys": ["rate_limit"],
+      "health_check_keys": ["healthy", "provider", "message"],
+      "lazy_server_init": true,
+      "model_catalog_cache_key": "cache_read_per_1m",
+      "cache_read_multiplier": 0.5
+    },
+    "aurarouter-antigravity": {
+      "tools_exposed": [
+        "provider.generate",
+        "provider.generate_with_history",
+        "provider.list_models",
+        "provider.capabilities",
+        "provider.health_check"
+      ],
+      "response_keys": [
+        "text",
+        "model_id",
+        "input_tokens",
+        "output_tokens",
+        "cached_input_tokens",
+        "context_limit",
+        "ttft_s"
+      ],
+      "health_check_keys": ["status", "has_sdk", "has_api_key", "default_model"],
+      "health_check_alignment_note": "Returns status='healthy'|'degraded' instead of bool 'healthy'; TG-12 McpProvider.get_telemetry must unwrap FastMCP text blocks and accept healthy==True or status=='healthy'.",
+      "lazy_server_init": true,
+      "prefix_cache_mechanism": "system_instructions_folding"
+    }
+  }
+}

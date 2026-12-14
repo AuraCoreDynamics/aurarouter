@@ -214,6 +214,8 @@ class ModelPrice:
 
     input_per_million: float
     output_per_million: float
+    cache_read_per_million: float | None = None
+    cache_write_per_million: float | None = None
 
 
 # ── Built-in defaults ────────────────────────────────────────────────
@@ -222,33 +224,34 @@ _BUILTIN_PRICES: dict[str, ModelPrice] = {
     "ollama:*": ModelPrice(0.0, 0.0),
     "llamacpp:*": ModelPrice(0.0, 0.0),
     "llamacpp-server:*": ModelPrice(0.0, 0.0),
-    # Google cloud models
-    "google:*": ModelPrice(0.10, 0.40),
-    "gemini:*": ModelPrice(0.15, 0.60),
-    "gemini-2.0-flash": ModelPrice(0.10, 0.40),
-    "gemini-2.0-pro": ModelPrice(1.25, 5.00),
-    "gemini-2.5-pro": ModelPrice(1.25, 10.00),
-    "gemini-2.5-flash": ModelPrice(0.15, 0.60),
-    # Anthropic cloud models
-    "anthropic:*": ModelPrice(3.00, 15.00),
-    "claude:*": ModelPrice(3.00, 15.00),
-    "claude-sonnet-4-20250514": ModelPrice(3.00, 15.00),
-    "claude-opus-4-20250514": ModelPrice(15.00, 75.00),
-    "claude-3-5-haiku-20241022": ModelPrice(0.80, 4.00),
-    # OpenAI & Azure OpenAI cloud models
-    "openai:*": ModelPrice(2.50, 10.00),
-    "azure_openai:*": ModelPrice(2.50, 10.00),
-    "gpt-4o": ModelPrice(2.50, 10.00),
-    "gpt-4o-mini": ModelPrice(0.15, 0.60),
-    "gpt-4.1": ModelPrice(2.00, 8.00),
-    "gpt-4.1-mini": ModelPrice(0.40, 1.60),
-    "gpt-4.1-nano": ModelPrice(0.10, 0.40),
-    "gpt-5": ModelPrice(1.25, 10.00),
-    "gpt-5-mini": ModelPrice(0.25, 2.00),
-    "o3": ModelPrice(2.00, 8.00),
-    "o3-mini": ModelPrice(1.10, 4.40),
-    "o4-mini": ModelPrice(1.10, 4.40),
-    "o1": ModelPrice(15.00, 60.00),
+    # Google cloud models (cache read = 0.25x input)
+    "google:*": ModelPrice(0.10, 0.40, 0.025),
+    "gemini:*": ModelPrice(0.15, 0.60, 0.0375),
+    "gemini-2.0-flash": ModelPrice(0.10, 0.40, 0.025),
+    "gemini-2.0-pro": ModelPrice(1.25, 5.00, 0.3125),
+    "gemini-2.5-pro": ModelPrice(1.25, 10.00, 0.3125),
+    "gemini-2.5-flash": ModelPrice(0.15, 0.60, 0.0375),
+    # Anthropic cloud models (cache read = 0.10x input, cache write = 1.25x input)
+    "anthropic:*": ModelPrice(3.00, 15.00, 0.30, 3.75),
+    "claude:*": ModelPrice(3.00, 15.00, 0.30, 3.75),
+    "claude-sonnet-4-20250514": ModelPrice(3.00, 15.00, 0.30, 3.75),
+    "claude-opus-4-20250514": ModelPrice(15.00, 75.00, 1.50, 18.75),
+    "claude-3-5-haiku-20241022": ModelPrice(0.80, 4.00, 0.08, 1.00),
+    "claude-3-5-haiku": ModelPrice(0.80, 4.00, 0.08, 1.00),
+    # OpenAI & Azure OpenAI cloud models (cache read = 0.50x input)
+    "openai:*": ModelPrice(2.50, 10.00, 1.25),
+    "azure_openai:*": ModelPrice(2.50, 10.00, 1.25),
+    "gpt-4o": ModelPrice(2.50, 10.00, 1.25),
+    "gpt-4o-mini": ModelPrice(0.15, 0.60, 0.075),
+    "gpt-4.1": ModelPrice(2.00, 8.00, 1.00),
+    "gpt-4.1-mini": ModelPrice(0.40, 1.60, 0.20),
+    "gpt-4.1-nano": ModelPrice(0.10, 0.40, 0.05),
+    "gpt-5": ModelPrice(1.25, 10.00, 0.625),
+    "gpt-5-mini": ModelPrice(0.25, 2.00, 0.125),
+    "o3": ModelPrice(2.00, 8.00, 1.00),
+    "o3-mini": ModelPrice(1.10, 4.40, 0.55),
+    "o4-mini": ModelPrice(1.10, 4.40, 0.55),
+    "o1": ModelPrice(15.00, 60.00, 7.50),
 }
 
 _ZERO = ModelPrice(0.0, 0.0)
@@ -346,6 +349,9 @@ class CostEngine:
         output_tokens: int,
         model_name: str,
         provider: str,
+        cached_input_tokens: int = 0,
+        cache_creation_tokens: int = 0,
+        reasoning_tokens: int = 0,
     ) -> float:
         """Return the dollar cost for a single request."""
         # Try dynamic estimator first
@@ -353,13 +359,32 @@ class CostEngine:
             cost = self._estimator.estimate(provider, model_name, input_tokens, output_tokens)
             if cost is not None:
                 return cost
-                
+
         # Fallback to static pricing catalog
         price = self._catalog.get_price(model_name, provider)
-        return (
-            input_tokens * price.input_per_million
-            + output_tokens * price.output_per_million
+        cached_in = max(0, int(cached_input_tokens))
+        cache_write = max(0, int(cache_creation_tokens))
+        uncached_in = max(0, int(input_tokens) - cached_in - cache_write)
+        out_tokens = max(0, int(output_tokens))
+        _ = max(0, int(reasoning_tokens))
+
+        cache_read_rate = (
+            price.cache_read_per_million
+            if price.cache_read_per_million is not None
+            else price.input_per_million
+        )
+        cache_write_rate = (
+            price.cache_write_per_million
+            if price.cache_write_per_million is not None
+            else price.input_per_million
+        )
+        total = (
+            uncached_in * price.input_per_million
+            + cached_in * cache_read_rate
+            + cache_write * cache_write_rate
+            + out_tokens * price.output_per_million
         ) / 1_000_000
+        return max(0.0, total)
 
     # ── Shadow cost ──────────────────────────────────────────────────
 
@@ -399,7 +424,15 @@ class CostEngine:
         """Sum dollar cost of all recorded usage in the date range."""
         records = self._store.query(start=start, end=end)
         return sum(
-            self.calculate_cost(r.input_tokens, r.output_tokens, r.model_id, r.provider)
+            self.calculate_cost(
+                r.input_tokens,
+                r.output_tokens,
+                r.model_id,
+                r.provider,
+                cached_input_tokens=r.cached_input_tokens,
+                cache_creation_tokens=r.cache_creation_tokens,
+                reasoning_tokens=r.reasoning_tokens,
+            )
             for r in records
         )
 
@@ -413,7 +446,13 @@ class CostEngine:
         breakdown: dict[str, float] = {}
         for r in records:
             cost = self.calculate_cost(
-                r.input_tokens, r.output_tokens, r.model_id, r.provider
+                r.input_tokens,
+                r.output_tokens,
+                r.model_id,
+                r.provider,
+                cached_input_tokens=r.cached_input_tokens,
+                cache_creation_tokens=r.cache_creation_tokens,
+                reasoning_tokens=r.reasoning_tokens,
             )
             breakdown[r.provider] = breakdown.get(r.provider, 0.0) + cost
         return breakdown

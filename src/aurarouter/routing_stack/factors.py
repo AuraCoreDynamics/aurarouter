@@ -136,10 +136,13 @@ class HeadroomFactor:
 
     name = "headroom"
 
-    def __init__(self, rate_tracker: RateLimitTracker | None) -> None:
+    def __init__(self, rate_tracker: RateLimitTracker | None, enabled: bool = True) -> None:
         self._rate_tracker = rate_tracker
+        self._enabled = bool(enabled)
 
     def score(self, model_id: str, model_cfg: dict) -> FactorScore:
+        if not self._enabled:
+            return FactorScore(self.name, 1.0, "rate_limits_disabled")
         if self._rate_tracker is None:
             return FactorScore(self.name, 1.0, "untracked")
         util = model_cfg.get("_peek_util") if isinstance(model_cfg, dict) else None
@@ -206,9 +209,10 @@ class CacheAffinityFactor:
 
         vendor = resolve_canonical_vendor(model_id, model_cfg)
         provider = str(model_cfg.get("provider", "")).lower()
-        ttl, gamma = _CACHE_TTL_BY_PROVIDER.get(
+        raw_ttl, gamma = _CACHE_TTL_BY_PROVIDER.get(
             vendor, _CACHE_TTL_BY_PROVIDER.get(provider, (180.0, 0.15))
         )
+        ttl = max(1e-3, float(raw_ttl))
         now_ts = now_wall if now_wall is not None else time.time()
         age = max(0.0, now_ts - ctx.last_routed_at)
         if age >= ttl:
@@ -229,39 +233,73 @@ class ElasticCostPenalty:
 
     @staticmethod
     def estimate_raw_cost_usd(
-        model_id: str, model_cfg: dict, est_in: int, est_out: int
+        model_id: str,
+        model_cfg: dict,
+        est_in: int,
+        est_out: int,
+        *,
+        cache_warm: bool = False,
+        cacheable_prefix_ratio: float = 0.0,
     ) -> float:
-        """Lock-free dollar cost estimate for a candidate model."""
+        """Lock-free dollar cost estimate for a candidate model (cache-discount aware)."""
         inp_rate = model_cfg.get("cost_per_1m_input")
         out_rate = model_cfg.get("cost_per_1m_output")
-        if inp_rate is not None and out_rate is not None:
-            in_tok = max(64, est_in)
-            out_tok = max(64, est_out)
-            return (in_tok * float(inp_rate) + out_tok * float(out_rate)) / 1_000_000.0
+        cache_read_rate = model_cfg.get("cost_per_1m_cache_read")
 
         provider = str(model_cfg.get("provider", ""))
         endpoint = model_cfg.get("endpoint") or model_cfg.get("mcp_endpoint")
-        if not is_cloud_tier(model_cfg.get("hosting_tier"), provider, endpoint=endpoint):
-            inp_rate = float(inp_rate or 0.0)
-            out_rate = float(out_rate or 0.0)
-        else:
-            model_name = str(model_cfg.get("model_name", model_id))
-            vendor = resolve_canonical_vendor(model_id, model_cfg)
-            price = (
-                _BUILTIN_PRICES.get(model_name)
-                or _BUILTIN_PRICES.get(f"{vendor}:*")
-                or _BUILTIN_PRICES.get(f"{provider}:*")
-            )
-            if price is not None:
-                inp_rate = price.input_per_million if inp_rate is None else inp_rate
-                out_rate = price.output_per_million if out_rate is None else out_rate
-            else:
+        cloud = is_cloud_tier(model_cfg.get("hosting_tier"), provider, endpoint=endpoint)
+
+        if inp_rate is None or out_rate is None or cache_read_rate is None:
+            if not cloud:
                 inp_rate = float(inp_rate or 0.0)
                 out_rate = float(out_rate or 0.0)
+                cache_read_rate = float(cache_read_rate if cache_read_rate is not None else inp_rate)
+            else:
+                model_name = str(model_cfg.get("model_name", model_id))
+                vendor = resolve_canonical_vendor(model_id, model_cfg)
+                price = (
+                    _BUILTIN_PRICES.get(model_name)
+                    or _BUILTIN_PRICES.get(f"{vendor}:*")
+                    or _BUILTIN_PRICES.get(f"{provider}:*")
+                )
+                if price is not None:
+                    inp_rate = price.input_per_million if inp_rate is None else inp_rate
+                    out_rate = price.output_per_million if out_rate is None else out_rate
+                    if cache_read_rate is None:
+                        cache_read_rate = (
+                            price.cache_read_per_million
+                            if price.cache_read_per_million is not None
+                            else inp_rate
+                        )
+                else:
+                    inp_rate = float(inp_rate or 0.0)
+                    out_rate = float(out_rate or 0.0)
+                    cache_read_rate = float(
+                        cache_read_rate if cache_read_rate is not None else inp_rate
+                    )
 
-        in_tok = max(64, est_in)
-        out_tok = max(64, est_out)
-        return (in_tok * float(inp_rate) + out_tok * float(out_rate)) / 1_000_000.0
+        in_tok = max(64, int(est_in))
+        out_tok = max(64, int(est_out))
+
+        if (
+            cache_warm
+            and isinstance(cacheable_prefix_ratio, (int, float))
+            and not isinstance(cacheable_prefix_ratio, bool)
+            and math.isfinite(cacheable_prefix_ratio)
+            and cacheable_prefix_ratio > 0.0
+        ):
+            prefix_ratio = min(1.0, max(0.0, float(cacheable_prefix_ratio)))
+            cached_in = int(in_tok * prefix_ratio)
+            uncached_in = max(0, in_tok - cached_in)
+            input_cost = uncached_in * float(inp_rate) + cached_in * float(cache_read_rate)
+        else:
+            input_cost = in_tok * float(inp_rate)
+
+        total = (input_cost + out_tok * float(out_rate)) / 1_000_000.0
+        if not math.isfinite(total):
+            return 0.0
+        return max(0.0, total)
 
     def lambda_for_complexity(self, complexity_score: int) -> float:
         c = max(1, min(10, int(complexity_score)))
@@ -274,9 +312,14 @@ class ElasticCostPenalty:
         complexity_score: int,
         lam: float | None = None,
     ) -> FactorScore:
-        if max_chain_cost <= 1e-9 or raw_cost <= 0.0:
+        if (
+            not math.isfinite(raw_cost)
+            or not math.isfinite(max_chain_cost)
+            or max_chain_cost <= 1e-9
+            or raw_cost <= 1e-12
+        ):
             return FactorScore(self.name, 0.0, "free_or_zero")
-        norm_cost = min(1.0, raw_cost / max_chain_cost)
+        norm_cost = min(1.0, max(0.0, raw_cost / max(max_chain_cost, 1e-9)))
         lam_val = lam if lam is not None else self.lambda_for_complexity(complexity_score)
         penalty = lam_val * norm_cost
         return FactorScore(

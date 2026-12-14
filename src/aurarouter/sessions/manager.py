@@ -107,6 +107,92 @@ class DefaultCompactionStrategy(CompactionStrategy):
         return session
 
 
+class ExtractiveCompactionStrategy(CompactionStrategy):
+    """Zero-LLM deterministic extractive compaction + tombstoning strategy."""
+
+    def __init__(
+        self,
+        keep_recent: int = 2,
+        max_summary_chars: int = 1200,
+        fallback_strategy: CompactionStrategy | None = None,
+    ) -> None:
+        self._keep_recent = max(1, int(keep_recent))
+        self._max_summary_chars = max(128, int(max_summary_chars))
+        self._fallback_strategy = fallback_strategy
+
+    @staticmethod
+    def _extract_turn_snippet(msg: Message) -> str:
+        if msg.gist and msg.gist.strip():
+            return f"[{msg.role}] {msg.gist.strip()}"
+        for raw_line in msg.content.splitlines():
+            stripped = raw_line.strip()
+            if not stripped or stripped.startswith("```"):
+                continue
+            if len(stripped) > 160:
+                stripped = stripped[:157] + "..."
+            return f"[{msg.role}] {stripped}"
+        return ""
+
+    def condense(self, session: Session, generate_fn: Callable | None = None) -> Session:
+        if len(session.history) <= self._keep_recent:
+            return session
+
+        old_messages = session.history[: -self._keep_recent]
+        recent_messages = session.history[-self._keep_recent :]
+
+        to_extract: list[Message] = []
+        messages_to_keep_as_tombstones: list[Message] = []
+
+        for m in old_messages:
+            is_tool_output = m.role == "tool" or (
+                m.role == "user"
+                and (m.content.strip().startswith("{") or m.content.strip().startswith("["))
+            )
+            if is_tool_output and len(m.content) > 500:
+                m.tombstoned = True
+                messages_to_keep_as_tombstones.append(m)
+            else:
+                to_extract.append(m)
+
+        if not to_extract:
+            session.history = messages_to_keep_as_tombstones + recent_messages
+            return session
+
+        bullets: list[str] = []
+        char_budget = self._max_summary_chars
+        for m in to_extract:
+            snippet = self._extract_turn_snippet(m)
+            if not snippet:
+                continue
+            entry = f"- {snippet}"
+            if len(entry) + 1 > char_budget and bullets:
+                break
+            bullets.append(entry[:char_budget])
+            char_budget = max(0, char_budget - (len(entry) + 1))
+
+        summary = "\n".join(bullets).strip()
+        if not summary:
+            if self._fallback_strategy is not None and generate_fn is not None:
+                return self._fallback_strategy.condense(session, generate_fn)
+            return session
+
+        gist = Gist(
+            source_role="extractive",
+            source_model_id="",
+            summary=summary,
+            replaces_count=len(to_extract),
+        )
+        session.add_gist(gist)
+
+        old_tokens_removed = sum(m.tokens for m in to_extract)
+        summary_tokens = count_tokens(summary)
+        session.history = messages_to_keep_as_tombstones + recent_messages
+        session.token_stats.input_tokens = max(
+            0, session.token_stats.input_tokens - old_tokens_removed + summary_tokens
+        )
+        return session
+
+
 class SessionManager:
     """Manages session lifecycle, context pressure, and gisting.
 
@@ -127,6 +213,8 @@ class SessionManager:
         compaction_strategy: Optional custom compaction strategy (Task 4.1).
     """
 
+    _VALID_AUTO_GIST_MODES = frozenset({"always", "lazy_on_pressure", "off"})
+
     def __init__(
         self,
         store: SessionStore,
@@ -135,13 +223,60 @@ class SessionManager:
         generate_fn: Optional[Callable[[str, str], str]] = None,
         compaction_strategy: CompactionStrategy | None = None,
         resume_context_builder: ResumeContextBuilder | None = None,
+        auto_gist_mode: str | None = None,
+        compaction_mode: str = "default",
     ):
         self._store = store
         self._threshold = condensation_threshold
         self._auto_gist = auto_gist
+        if auto_gist_mode is not None:
+            norm_gist = str(auto_gist_mode).strip().lower()
+            self._auto_gist_mode = (
+                norm_gist if norm_gist in self._VALID_AUTO_GIST_MODES else "lazy_on_pressure"
+            )
+        else:
+            self._auto_gist_mode = "always" if auto_gist else "off"
         self._generate_fn = generate_fn
-        self._compaction_strategy = compaction_strategy or DefaultCompactionStrategy()
+        if compaction_strategy is not None:
+            self._compaction_strategy = compaction_strategy
+        elif str(compaction_mode).strip().lower() == "extractive_first":
+            self._compaction_strategy = ExtractiveCompactionStrategy()
+        else:
+            self._compaction_strategy = DefaultCompactionStrategy()
         self._resume_context_builder = resume_context_builder
+
+    @classmethod
+    def from_config(
+        cls,
+        store: SessionStore,
+        config: object,
+        generate_fn: Optional[Callable[[str, str], str]] = None,
+    ) -> SessionManager:
+        """Construct a SessionManager honoring Phase 0 ``sessions`` config defaults."""
+        sess_cfg = config.get_sessions_config() if hasattr(config, "get_sessions_config") else {}
+        if not isinstance(sess_cfg, dict):
+            sess_cfg = {}
+        threshold = float(sess_cfg.get("condensation_threshold", 0.8))
+        auto_gist = bool(sess_cfg.get("auto_gist", True))
+        auto_gist_mode = str(
+            sess_cfg.get("auto_gist_mode", "lazy_on_pressure" if auto_gist else "off")
+        )
+        compaction_mode = str(sess_cfg.get("compaction_mode", "extractive_first"))
+        return cls(
+            store=store,
+            condensation_threshold=threshold,
+            auto_gist=auto_gist,
+            generate_fn=generate_fn,
+            auto_gist_mode=auto_gist_mode,
+            compaction_mode=compaction_mode,
+        )
+
+    def _should_inject_gist(self, session: Session) -> bool:
+        if not self._auto_gist or self._auto_gist_mode == "off":
+            return False
+        if self._auto_gist_mode == "always":
+            return True
+        return self.check_pressure(session)
 
     def set_compaction_strategy(self, strategy: CompactionStrategy) -> None:
         """Set a custom compaction strategy (Task 4.1)."""
@@ -331,49 +466,65 @@ class SessionManager:
         # Build context prefix from shared gists
         context_prefix = session.get_context_prefix()
         
-        # Check for staleness (Task 1.4)
+        # Check for staleness (Task 1.4) using total_seconds() so >24h deltas never wrap
         now = datetime.now(timezone.utc)
+        staleness_mins = 0
         try:
             updated_at = datetime.fromisoformat(session.updated_at)
-            is_stale = (now - updated_at) > timedelta(minutes=20)
+            if updated_at.tzinfo is None:
+                updated_at = updated_at.replace(tzinfo=timezone.utc)
+            staleness_secs = max(0.0, (now - updated_at).total_seconds())
+            is_stale = staleness_secs > timedelta(minutes=20).total_seconds()
+            staleness_mins = int(staleness_secs // 60)
         except (ValueError, TypeError):
             is_stale = False
-            
+
+        resume_block = ""
         if is_stale and messages:
-            staleness_mins = (now - updated_at).seconds // 60
-            resume_block = f"\n[SESSION RESUME: This conversation was paused {staleness_mins}m ago.]"
-            
-            # Include reasoning trace summary if present in metadata
+            resume_block = f"[SESSION RESUME: This conversation was paused {staleness_mins}m ago.]"
             if "monologue_trace" in session.metadata:
                 trace = session.metadata["monologue_trace"]
                 resume_block += f"\n[REASONING STATE: {len(trace)} monologue steps archived.]"
             if "speculative_trace" in session.metadata:
                 trace = session.metadata["speculative_trace"]
                 resume_block += f"\n[SPECULATIVE STATE: {len(trace)} speculative steps archived.]"
-                
-            context_prefix = context_prefix + resume_block if context_prefix else resume_block
 
-        # System messages to prepend
+        # System messages to prepend (kept free of per-minute timestamp churn for KV cache stability)
         system_messages = []
         if persona_prompt:
             system_messages.append({"role": "system", "content": persona_prompt})
-        
+
         if context_prefix:
             system_messages.append({"role": "system", "content": context_prefix})
 
         messages = system_messages + messages
 
-        # Inject gist instruction into the last user message
-        if self._auto_gist and messages:
+        # Place [SESSION RESUME] and/or gist instruction on the active user turn tail
+        inject_gist_now = self._should_inject_gist(session)
+        if messages and (resume_block or inject_gist_now):
+            placed_on_user = False
             for i in range(len(messages) - 1, -1, -1):
                 if messages[i]["role"] == "user":
                     updated_msg = dict(messages[i])
-                    updated_msg["content"] = inject_gist_instruction(messages[i]["content"])
+                    content_out = str(updated_msg.get("content", ""))
+                    if resume_block:
+                        content_out = f"{content_out}\n\n{resume_block}" if content_out else resume_block
+                    if inject_gist_now:
+                        content_out = inject_gist_instruction(content_out)
+                    updated_msg["content"] = content_out
                     if "tokens" in updated_msg:
-                        # Content changed by appending GIST_INSTRUCTION; force token recount for active turn
+                        # Content changed; force token recount for active turn
                         updated_msg["tokens"] = 0
                     messages[i] = updated_msg
+                    placed_on_user = True
                     break
+            if resume_block and not placed_on_user:
+                last_msg = dict(messages[-1])
+                last_content = str(last_msg.get("content", ""))
+                last_msg["content"] = f"{last_content}\n\n{resume_block}" if last_content else resume_block
+                if "tokens" in last_msg:
+                    last_msg["tokens"] = 0
+                messages[-1] = last_msg
 
         return messages
 
@@ -405,9 +556,11 @@ class SessionManager:
         """
         from aurarouter.savings.models import GenerateResult as GR
 
-        # 1. Add user message
+        # 1. Add user message and auto-compact with zero-LLM extractive strategy if pressured
         tokens = count_tokens(message)
         session.add_message(Message(role="user", content=message, tokens=tokens))
+        if isinstance(self._compaction_strategy, ExtractiveCompactionStrategy) and self.check_pressure(session):
+            session = self.condense(session)
 
         # 2. Fetch persona prompt if associated
         persona_id = session.metadata.get("persona_id")
@@ -525,8 +678,8 @@ class SessionManager:
         # 8. Persist
         self.save_session(session)
 
-        # 9. Fallback gist if needed
-        if self._auto_gist and result.gist is None:
+        # 9. Fallback gist if needed (respecting auto_gist_mode)
+        if inject_gist and self._should_inject_gist(session) and result.gist is None:
             self.generate_fallback_gist(session, result.text, result.model_id)
 
         return result
@@ -534,8 +687,10 @@ class SessionManager:
     def check_pressure(self, session: Session) -> bool:
         """Check if the session's context pressure exceeds the threshold.
 
-        Returns True if condensation is needed.
+        Returns True if condensation is needed (False when context_limit <= 0).
         """
+        if session.token_stats.context_limit <= 0:
+            return False
         return session.token_stats.pressure >= self._threshold
 
     def condense(self, session: Session) -> Session:
@@ -544,7 +699,9 @@ class SessionManager:
         Returns:
             The updated session with condensed history.
         """
-        if self._generate_fn is None:
+        if self._generate_fn is None and not isinstance(
+            self._compaction_strategy, ExtractiveCompactionStrategy
+        ):
             logger.warning("Condensation skipped: generate_fn not bound")
             return session
 
@@ -588,7 +745,7 @@ class SessionManager:
                             m.gist_tokens = count_tokens(clean_summary)
                         break
                 self._store.save(session)
-        except Exception as ex:  # noqa: F841
+        except Exception:
             logger.debug("sessions.manager.generate_fallback_gist_error", exc_info=True)
             logger.debug("Fallback gist generation failed", exc_info=True)
 

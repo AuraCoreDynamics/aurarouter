@@ -12,13 +12,19 @@ threshold, the expert is skipped (node idles), saving compute.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
+import math
+from pathlib import Path
+import re
 import time
 import uuid
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Callable
 
 from aurarouter._logging import get_logger
+from aurarouter.budgeter import build_prefix_stable_prompt
+from aurarouter.sessions.projector import SessionProjector
 
 if TYPE_CHECKING:
     from aurarouter.config import ConfigLoader
@@ -28,6 +34,9 @@ if TYPE_CHECKING:
     from aurarouter.sovereignty.gate import SovereigntyGate
 
 logger = get_logger("AuraRouter.Monologue")
+
+_CRITIC_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+_ANCHOR_MAX_CHARS = 512
 
 
 @dataclass
@@ -108,6 +117,7 @@ class MonologueOrchestrator:
         self._sovereignty_gate = sovereignty_gate
         self._rag_pipeline = rag_pipeline
         self._sessions: dict[str, MonologueResult] = {}
+        self._projector = SessionProjector()
 
     @property
     def config(self) -> ConfigLoader:
@@ -119,6 +129,75 @@ class MonologueOrchestrator:
 
     def is_enabled(self) -> bool:
         return bool(self._get_config_value("monologue", False))
+
+    @property
+    def max_trace_tokens(self) -> int:
+        raw = self._get_config_value("monologue_max_trace_tokens", 1024)
+        if isinstance(raw, bool):
+            return 1024
+        try:
+            return max(64, int(raw))
+        except (TypeError, ValueError):
+            return 1024
+
+    def _bound_trace_text(self, text: str, max_tokens: int | None = None) -> str:
+        """Elide oversized intermediate reasoning trace text middle-out to token budget."""
+        if not text:
+            return ""
+        budget = max(32, int(max_tokens if max_tokens is not None else self.max_trace_tokens))
+        bounded, _ = self._projector.elide_middle_out(text, max_tokens=budget)
+        return bounded
+
+    @staticmethod
+    def _parse_critic_json(raw_text: str) -> tuple[float, str, list[str]]:
+        """Parse Critic JSON safely, stripping optional markdown fences and surrounding prose.
+
+        Returns:
+            (clamped_score_0_to_1, feedback_str, focus_sections_list)
+        """
+        if not isinstance(raw_text, str) or not raw_text.strip():
+            return 0.0, "", []
+
+        candidate = raw_text.strip()
+        fence_match = _CRITIC_FENCE_RE.search(candidate)
+        if fence_match:
+            candidate = fence_match.group(1).strip()
+
+        data: Any = None
+        try:
+            data = json.loads(candidate)
+        except (json.JSONDecodeError, ValueError, TypeError):
+            first_brace = candidate.find("{")
+            last_brace = candidate.rfind("}")
+            if first_brace != -1 and last_brace > first_brace:
+                try:
+                    data = json.loads(candidate[first_brace : last_brace + 1])
+                except (json.JSONDecodeError, ValueError, TypeError):
+                    data = None
+
+        if not isinstance(data, dict):
+            return 0.0, "", []
+
+        raw_score = data.get("score", 0.0)
+        score = 0.0
+        if not isinstance(raw_score, bool):
+            try:
+                f_score = float(raw_score)
+                if math.isfinite(f_score):
+                    score = min(1.0, max(0.0, f_score))
+            except (TypeError, ValueError):
+                score = 0.0
+
+        raw_feedback = data.get("feedback", "")
+        feedback = str(raw_feedback) if raw_feedback is not None else ""
+
+        raw_focus = data.get("focus_sections", [])
+        focus_sections = (
+            [str(item) for item in raw_focus if item is not None and str(item).strip()]
+            if isinstance(raw_focus, list)
+            else []
+        )
+        return score, feedback, focus_sections
 
     def get_session(self, session_id: str) -> MonologueResult | None:
         return self._sessions.get(session_id)
@@ -158,7 +237,7 @@ class MonologueOrchestrator:
                 ref_chain = self._sovereignty_gate.enforce(
                     ref_chain, self.config, sovereignty_result
                 )
-            except Exception as ex:  # noqa: F841
+            except Exception:
                 logger.debug("monologue._select_experts_error", exc_info=True)
                 return None, None, None
 
@@ -202,22 +281,73 @@ class MonologueOrchestrator:
                 )
                 if result:
                     data = json.loads(result) if isinstance(result, str) else result
-                    return float(data.get("combined_score", 1.0))
+                    raw_val = data.get("combined_score", 1.0) if isinstance(data, dict) else 1.0
+                    if not isinstance(raw_val, bool):
+                        fval = float(raw_val)
+                        if math.isfinite(fval):
+                            return min(1.0, max(0.0, fval))
+                    return 1.0
         except Exception as exc:
             logger.debug("Anchor scoring failed (assume relevant): %s", exc)
         return 1.0
 
+    def _persist_local_trace_pointer(self, step: ReasoningStep, sha256_hex: str) -> str:
+        """Persist full step output to local trace WAL if writable and return compact pointer."""
+        session_prefix = step.step_id.split("-", 1)[0] if "-" in step.step_id else step.step_id
+        try:
+            trace_dir = Path.home() / ".auracore" / "aurarouter" / "monologue_traces"
+            trace_dir.mkdir(parents=True, exist_ok=True)
+            trace_file = trace_dir / f"{session_prefix}.jsonl"
+            record = json.dumps(
+                {
+                    "step_id": step.step_id,
+                    "role": step.role,
+                    "model_id": step.model_id,
+                    "iteration": step.iteration,
+                    "sha256": sha256_hex,
+                    "output": step.output,
+                },
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8") + b"\n"
+            with trace_file.open("ab") as fh:
+                offset = fh.tell()
+                fh.write(record)
+            return f"{trace_file.name}@{offset}"
+        except OSError:
+            return f"mem#{step.step_id}"
+
+    def _build_compact_anchor_content(self, step: ReasoningStep) -> str:
+        """Build a <= 512-char anchor digest with SHA-256 and local WAL pointer."""
+        raw_output = step.output or ""
+        sha_hex = hashlib.sha256(raw_output.encode("utf-8", errors="replace")).hexdigest()
+        ptr = self._persist_local_trace_pointer(step, sha_hex)
+        header = f"[role={step.role} iter={step.iteration} sha256={sha_hex[:16]} ptr={ptr}] "
+        budget = max(32, _ANCHOR_MAX_CHARS - len(header))
+        normalized = " ".join(raw_output.split())
+        if len(normalized) <= budget:
+            digest = normalized
+        else:
+            head_len = max(16, int(budget * 0.65) - 3)
+            tail_len = max(12, budget - head_len - 3)
+            digest = f"{normalized[:head_len]}...{normalized[-tail_len:]}"
+        compact = f"{header}{digest}"
+        return compact[:_ANCHOR_MAX_CHARS]
+
     async def _write_anchor(self, step: ReasoningStep) -> None:
-        """Write a latent anchor to WAL via auraxlm.write_anchor MCP tool."""
+        """Write a compact <= 512-char latent anchor digest + pointer to auraxlm.write_anchor."""
         if self._mcp_registry is None:
             return
         try:
             clients = self._mcp_registry.get_clients_with_capability("anchor")
+            if not clients:
+                return
+            compact_content = self._build_compact_anchor_content(step)
             for client in clients:
                 await asyncio.to_thread(
                     client.call_tool, "auraxlm.write_anchor",
                     anchor_id=step.step_id, model_id=step.model_id,
-                    session_id=step.step_id, content=step.output,
+                    session_id=step.step_id, content=compact_content,
                 )
                 return
         except Exception as exc:
@@ -229,13 +359,14 @@ class MonologueOrchestrator:
         Uses Jaccard similarity on word sets as a lightweight proxy
         for cosine similarity on embeddings.
         """
-        words_a = set(text_a.lower().split())
-        words_b = set(text_b.lower().split())
+        words_a = set((text_a or "").lower().split())
+        words_b = set((text_b or "").lower().split())
         if not words_a or not words_b:
             return 0.0
         intersection = words_a & words_b
         union = words_a | words_b
-        return len(intersection) / len(union)
+        ratio = float(len(intersection)) / max(1, len(union))
+        return min(1.0, max(0.0, ratio)) if math.isfinite(ratio) else 0.0
 
     async def reason(
         self,
@@ -301,7 +432,10 @@ class MonologueOrchestrator:
             return result
 
         full_prompt = f"{context}\n\n{task}" if context else task
+        static_ctx_section = f"CONTEXT:\n{context}" if context else ""
         previous_output = ""
+        last_critic_feedback = ""
+        has_refined_candidate = False
 
         for iteration in range(1, max_iterations + 1):
             emit(f"[MONOLOGUE ITERATION {iteration}]")
@@ -311,60 +445,64 @@ class MonologueOrchestrator:
             if anchor_ids:
                 emit(f"[MONOLOGUE ANCHORS] Found {len(anchor_ids)} relevant anchors")
 
-            # Step 2: Generator
-            emit(f"[MONOLOGUE STEP] Generating reasoning ({generator_model})...")
-            gen_relevancy = await self._score_anchor(
-                f"gen-{generator_model}", full_prompt
-            )
-            if gen_relevancy < mas_relevancy_threshold:
-                result.nodes_idled += 1
-                emit(f"[MONOLOGUE IDLE] Generator {generator_model} idled (relevancy={gen_relevancy:.2f})")
-                logger.info(
-                    "Monologue iter %d: generator %s idled (MAS relevancy=%.3f < %.3f)",
-                    iteration, generator_model, gen_relevancy, mas_relevancy_threshold,
+            # Step 2: Generator (runs on iteration 1, or when no refined candidate exists yet;
+            # skipped on iteration >= 2 once Refiner has already produced the next candidate)
+            if iteration == 1 or not has_refined_candidate:
+                emit(f"[MONOLOGUE STEP] Generating reasoning ({generator_model})...")
+                gen_relevancy = await self._score_anchor(
+                    f"gen-{generator_model}", full_prompt
                 )
-            else:
-                gen_prompt = (
-                    f"You are a Generator expert. Produce a detailed reasoning trace.\n"
-                    f"TASK: {full_prompt}\n"
-                )
-                if previous_output:
-                    gen_prompt += f"PREVIOUS REASONING:\n{previous_output}\n"
-                if anchor_ids:
-                    gen_prompt += f"RELEVANT ANCHORS: {', '.join(anchor_ids[:5])}\n"
-                
-                gen_tools, _ = get_allowed_tools_for_context("reasoning", generator_model, self.config)
-                if gen_tools:
-                    gen_prompt += f"ALLOWED TOOLS: {', '.join(gen_tools)}\n"
-                
-                gen_prompt += "Return your reasoning trace."
+                if gen_relevancy < mas_relevancy_threshold:
+                    result.nodes_idled += 1
+                    emit(f"[MONOLOGUE IDLE] Generator {generator_model} idled (relevancy={gen_relevancy:.2f})")
+                    logger.info(
+                        "Monologue iter %d: generator %s idled (MAS relevancy=%.3f < %.3f)",
+                        iteration, generator_model, gen_relevancy, mas_relevancy_threshold,
+                    )
+                else:
+                    gen_tools, _ = get_allowed_tools_for_context("reasoning", generator_model, self.config)
+                    gen_static_parts = [p for p in (static_ctx_section, f"ALLOWED TOOLS: {', '.join(gen_tools)}" if gen_tools else "") if p]
+                    gen_digest_parts: list[str] = []
+                    if anchor_ids:
+                        gen_digest_parts.append(f"RELEVANT ANCHORS: {', '.join(anchor_ids[:5])}")
+                    if previous_output:
+                        gen_digest_parts.append(f"PREVIOUS REASONING:\n{self._bound_trace_text(previous_output)}")
 
-                gen_result = self._fabric.execute(
-                    "reasoning", gen_prompt,
-                    chain_override=[generator_model] if generator_model else None,
-                    **exec_kw,
-                )
-                gen_output = gen_result.text if gen_result else ""
+                    gen_prompt, _ = build_prefix_stable_prompt(
+                        role_instruction="You are a Generator expert. Produce a detailed reasoning trace.",
+                        static_context="\n".join(gen_static_parts),
+                        prior_step_digest="\n".join(gen_digest_parts),
+                        dynamic_task=f"TASK: {task}",
+                        output_directive="Return your reasoning trace.",
+                    )
 
-                step = ReasoningStep(
-                    step_id=f"{session_id}-gen-{iteration}",
-                    role="generator",
-                    model_id=generator_model or "",
-                    input_prompt=gen_prompt,
-                    output=gen_output,
-                    latent_anchors_used=anchor_ids[:5],
-                    mas_relevancy_score=gen_relevancy,
-                    confidence=0.0,
-                    iteration=iteration,
-                    timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                )
-                result.reasoning_trace.append(step)
-                await self._write_anchor(step)
-                previous_output = gen_output
-                emit(f"[MONOLOGUE GEN] {len(gen_output)} chars produced")
+                    gen_result = self._fabric.execute(
+                        "reasoning", gen_prompt,
+                        chain_override=[generator_model] if generator_model else None,
+                        **exec_kw,
+                    )
+                    gen_output = gen_result.text if gen_result else ""
+
+                    step = ReasoningStep(
+                        step_id=f"{session_id}-gen-{iteration}",
+                        role="generator",
+                        model_id=generator_model or "",
+                        input_prompt=gen_prompt,
+                        output=gen_output,
+                        latent_anchors_used=anchor_ids[:5],
+                        mas_relevancy_score=gen_relevancy,
+                        confidence=0.0,
+                        iteration=iteration,
+                        timestamp=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    )
+                    result.reasoning_trace.append(step)
+                    await self._write_anchor(step)
+                    previous_output = gen_output
+                    emit(f"[MONOLOGUE GEN] {len(gen_output)} chars produced")
 
             # Step 3: Critic
             critic_score = 0.0
+            last_critic_feedback = ""
             if critic_model is not None and previous_output:
                 emit(f"[MONOLOGUE STEP] Critiquing reasoning ({critic_model})...")
                 crit_relevancy = await self._score_anchor(
@@ -378,16 +516,19 @@ class MonologueOrchestrator:
                         iteration, critic_model, crit_relevancy, mas_relevancy_threshold,
                     )
                 else:
-                    crit_prompt = (
-                        f"You are a Critic expert. Evaluate the reasoning trace and "
-                        f"assign a confidence score 0.0-1.0.\n"
-                        f"ORIGINAL TASK: {full_prompt}\n"
-                        f"REASONING TRACE:\n{previous_output}\n"
-                    )
                     crit_tools, _ = get_allowed_tools_for_context("reviewer", critic_model, self.config)
-                    if crit_tools:
-                        crit_prompt += f"ALLOWED TOOLS: {', '.join(crit_tools)}\n"
-                    crit_prompt += "Return JSON: {\"score\": 0.85, \"feedback\": \"...\"}"
+                    crit_static_parts = [p for p in (static_ctx_section, f"ALLOWED TOOLS: {', '.join(crit_tools)}" if crit_tools else "") if p]
+                    bounded_trace = self._bound_trace_text(previous_output)
+                    crit_prompt, _ = build_prefix_stable_prompt(
+                        role_instruction=(
+                            "You are a Critic expert. Evaluate the reasoning trace and "
+                            "assign a confidence score 0.0-1.0."
+                        ),
+                        static_context="\n".join(crit_static_parts),
+                        prior_step_digest=f"REASONING TRACE:\n{bounded_trace}",
+                        dynamic_task=f"ORIGINAL TASK: {task}",
+                        output_directive='Return JSON: {"score": 0.85, "feedback": "..."}',
+                    )
 
                     crit_result = self._fabric.execute(
                         "reviewer", crit_prompt, json_mode=True,
@@ -395,11 +536,12 @@ class MonologueOrchestrator:
                         **exec_kw,
                     )
                     crit_text = crit_result.text if crit_result else ""
-                    try:
-                        crit_data = json.loads(crit_text)
-                        critic_score = float(crit_data.get("score", 0.0))
-                    except (json.JSONDecodeError, ValueError, TypeError):
-                        critic_score = 0.0
+                    critic_score, crit_feedback, crit_focus = self._parse_critic_json(crit_text)
+                    if crit_feedback:
+                        focus_note = f" (focus: {', '.join(crit_focus)})" if crit_focus else ""
+                        last_critic_feedback = f"{crit_feedback}{focus_note}"
+                    else:
+                        last_critic_feedback = crit_text
 
                     crit_step = ReasoningStep(
                         step_id=f"{session_id}-crit-{iteration}",
@@ -421,42 +563,41 @@ class MonologueOrchestrator:
             if critic_score >= convergence_threshold:
                 emit(f"[MONOLOGUE CONVERGED] Score {critic_score:.2f} >= {convergence_threshold}")
                 result.convergence_reason = "confidence_threshold"
+                result.total_iterations = iteration
                 break
 
-            # Step 4b: Convergence check — output similarity
+            # Step 4b: Convergence check — candidate output similarity across iterations
             if iteration > 1 and len(result.reasoning_trace) >= 2:
-                gen_steps = [
-                    s for s in result.reasoning_trace if s.role == "generator"
+                candidate_steps = [
+                    s for s in result.reasoning_trace if s.role in ("generator", "refiner")
                 ]
-                if len(gen_steps) >= 2:
+                if len(candidate_steps) >= 2:
                     sim = self._compute_text_similarity(
-                        gen_steps[-1].output, gen_steps[-2].output
+                        candidate_steps[-1].output, candidate_steps[-2].output
                     )
                     if sim > 0.95:
                         emit(f"[MONOLOGUE CONVERGED] Output similarity={sim:.3f}")
                         result.convergence_reason = "output_similarity"
+                        result.total_iterations = iteration
                         break
 
             # Step 5: Refiner
             if refiner_model is not None and previous_output:
                 emit(f"[MONOLOGUE STEP] Refining reasoning ({refiner_model})...")
-                ref_prompt = (
-                    f"You are a Refiner expert. Produce a hardened, final response.\n"
-                    f"ORIGINAL TASK: {full_prompt}\n"
-                    f"REASONING TRACE:\n{previous_output}\n"
-                )
-                if crit_text := (
-                    result.reasoning_trace[-1].output
-                    if result.reasoning_trace and result.reasoning_trace[-1].role == "critic"
-                    else ""
-                ):
-                    ref_prompt += f"CRITIC FEEDBACK:\n{crit_text}\n"
-                
                 ref_tools, _ = get_allowed_tools_for_context("coding", refiner_model, self.config)
-                if ref_tools:
-                    ref_prompt += f"ALLOWED TOOLS: {', '.join(ref_tools)}\n"
-
-                ref_prompt += "Return the final hardened response."
+                ref_static_parts = [p for p in (static_ctx_section, f"ALLOWED TOOLS: {', '.join(ref_tools)}" if ref_tools else "") if p]
+                ref_digest_parts = [f"REASONING TRACE:\n{self._bound_trace_text(previous_output)}"]
+                if last_critic_feedback:
+                    ref_digest_parts.append(
+                        f"CRITIC FEEDBACK:\n{self._bound_trace_text(last_critic_feedback, max_tokens=max(64, self.max_trace_tokens // 2))}"
+                    )
+                ref_prompt, _ = build_prefix_stable_prompt(
+                    role_instruction="You are a Refiner expert. Produce a hardened, final response.",
+                    static_context="\n".join(ref_static_parts),
+                    prior_step_digest="\n".join(ref_digest_parts),
+                    dynamic_task=f"ORIGINAL TASK: {task}",
+                    output_directive="Return the final hardened response.",
+                )
 
                 ref_result = self._fabric.execute(
                     "coding", ref_prompt,
@@ -480,6 +621,7 @@ class MonologueOrchestrator:
                 result.reasoning_trace.append(ref_step)
                 await self._write_anchor(ref_step)
                 previous_output = ref_output
+                has_refined_candidate = bool(ref_result and ref_result.text)
                 emit("[MONOLOGUE REFINE] Improved reasoning produced")
 
             result.total_iterations = iteration

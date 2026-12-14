@@ -29,9 +29,12 @@ Config::
 
 from __future__ import annotations
 
+import contextlib
 import json
+import math
+import threading
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from typing import Any
 
 from aurarouter.media import (
@@ -73,6 +76,20 @@ _PASSTHROUGH_SAMPLING_KEYS = (
     "user",
     "n",
 )
+
+
+_ANTHROPIC_CACHE_CONTROL_CHAR_THRESHOLD = 4096
+
+
+def _safe_nonneg_int(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        return 0
+    if isinstance(val, float) and not math.isfinite(val):
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _has_snapshot_data(snap: RateLimitSnapshot | None) -> bool:
@@ -138,6 +155,43 @@ def _extract_logprobs(choice: dict[str, Any]) -> tuple[list[int] | None, list[fl
 
 class OpenAPIProvider(BaseProvider):
     """Provider for OpenAI-API-compatible ``/v1/chat/completions`` endpoints."""
+
+    def __init__(self, model_config: dict) -> None:
+        super().__init__(model_config)
+        self._client: httpx.Client | None = None
+        self._client_cls: Any = None
+        self._client_lock = threading.Lock()
+
+    @contextlib.contextmanager
+    def _pooled_client(self, timeout: float) -> Iterator[Any]:
+        """Reuse a pooled httpx.Client per instance while staying mock-safe in tests."""
+        client_factory = httpx.Client
+        is_patched = not isinstance(client_factory, type) or (
+            self._client_cls is not None and self._client_cls is not client_factory
+        )
+        if is_patched:
+            with self._http_client(timeout, client_factory=client_factory) as client:
+                yield client
+            return
+
+        with self._client_lock:
+            if self._client is None or getattr(self._client, "is_closed", False):
+                self._client = client_factory(timeout=timeout)
+                self._client_cls = client_factory
+            client = self._client
+        yield client
+
+    def close(self) -> None:
+        """Close the pooled HTTP client cleanly."""
+        with self._client_lock:
+            client = self._client
+            self._client = None
+            self._client_cls = None
+        if client is not None and hasattr(client, "close"):
+            try:
+                client.close()
+            except Exception:
+                logger.debug("providers.openapi.close_error", exc_info=True)
 
     def _resolve_dialect(self) -> str:
         explicit = str(self.config.get("api_dialect") or "").strip().lower()
@@ -268,7 +322,17 @@ class OpenAPIProvider(BaseProvider):
                 "messages": anth_messages,
             }
             if system_parts:
-                payload["system"] = "\n\n".join(system_parts)
+                sys_text = "\n\n".join(system_parts)
+                if len(sys_text) >= _ANTHROPIC_CACHE_CONTROL_CHAR_THRESHOLD:
+                    payload["system"] = [
+                        {
+                            "type": "text",
+                            "text": sys_text,
+                            "cache_control": {"type": "ephemeral"},
+                        }
+                    ]
+                else:
+                    payload["system"] = sys_text
             if "temperature" in params:
                 payload["temperature"] = params["temperature"]
             if stream:
@@ -353,17 +417,19 @@ class OpenAPIProvider(BaseProvider):
                 for b in blocks
                 if isinstance(b, dict) and b.get("type") == "text"
             )
-            usage = data.get("usage", {})
+            usage = data.get("usage", {}) or {}
             return GenerateResult(
                 text=text,
-                input_tokens=usage.get("input_tokens", 0),
-                output_tokens=usage.get("output_tokens", 0),
+                input_tokens=_safe_nonneg_int(usage.get("input_tokens", 0)),
+                output_tokens=_safe_nonneg_int(usage.get("output_tokens", 0)),
                 model_id=data.get("model") or model_name,
                 provider="openapi",
                 context_limit=self.get_context_limit(),
                 finish_reason=data.get("stop_reason"),
                 rate_limit=rate_snap,
-                ttft_s=elapsed,
+                ttft_s=max(0.0, float(elapsed)),
+                cached_input_tokens=_safe_nonneg_int(usage.get("cache_read_input_tokens", 0)),
+                cache_creation_tokens=_safe_nonneg_int(usage.get("cache_creation_input_tokens", 0)),
             )
 
         if dialect == "gemini":
@@ -372,17 +438,19 @@ class OpenAPIProvider(BaseProvider):
                 raise ValueError("Empty candidates in Gemini response")
             parts = candidates[0].get("content", {}).get("parts", [])
             text = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
-            usage = data.get("usageMetadata", {})
+            usage = data.get("usageMetadata", {}) or {}
             return GenerateResult(
                 text=text,
-                input_tokens=usage.get("promptTokenCount", 0),
-                output_tokens=usage.get("candidatesTokenCount", 0),
+                input_tokens=_safe_nonneg_int(usage.get("promptTokenCount", 0)),
+                output_tokens=_safe_nonneg_int(usage.get("candidatesTokenCount", 0)),
                 model_id=model_name,
                 provider="openapi",
                 context_limit=self.get_context_limit(),
                 finish_reason=candidates[0].get("finishReason"),
                 rate_limit=rate_snap,
-                ttft_s=elapsed,
+                ttft_s=max(0.0, float(elapsed)),
+                cached_input_tokens=_safe_nonneg_int(usage.get("cachedContentTokenCount", 0)),
+                reasoning_tokens=_safe_nonneg_int(usage.get("thoughtsTokenCount", 0)),
             )
 
         choices = data.get("choices", [])
@@ -395,13 +463,15 @@ class OpenAPIProvider(BaseProvider):
         else:
             text = choice.get("text") or ""
 
-        usage = data.get("usage", {})
+        usage = data.get("usage", {}) or {}
+        prompt_details = usage.get("prompt_tokens_details") or {}
+        comp_details = usage.get("completion_tokens_details") or {}
         tokens_out, logprobs_out = _extract_logprobs(choice) if return_tokens else (None, None)
 
         return GenerateResult(
             text=text,
-            input_tokens=usage.get("prompt_tokens", 0),
-            output_tokens=usage.get("completion_tokens", 0),
+            input_tokens=_safe_nonneg_int(usage.get("prompt_tokens", 0)),
+            output_tokens=_safe_nonneg_int(usage.get("completion_tokens", 0)),
             model_id=data.get("model") or model_name,
             provider="openapi",
             context_limit=self.get_context_limit(),
@@ -409,7 +479,9 @@ class OpenAPIProvider(BaseProvider):
             tokens=tokens_out,
             logprobs=logprobs_out,
             rate_limit=rate_snap,
-            ttft_s=elapsed,
+            ttft_s=max(0.0, float(elapsed)),
+            cached_input_tokens=_safe_nonneg_int(prompt_details.get("cached_tokens", 0)),
+            reasoning_tokens=_safe_nonneg_int(comp_details.get("reasoning_tokens", 0)),
         )
 
     @staticmethod
@@ -506,7 +578,7 @@ class OpenAPIProvider(BaseProvider):
         logger.debug("POST %s model=%s dialect=%s", url, model_name, dialect)
 
         t0 = time.monotonic()
-        with self._http_client(timeout, client_factory=httpx.Client) as client:
+        with self._pooled_client(timeout) as client:
             resp = client.post(url, json=payload, headers=headers)
             try:
                 resp.raise_for_status()
@@ -549,7 +621,7 @@ class OpenAPIProvider(BaseProvider):
 
         timeout = float(self.config.get("timeout", 120.0))
         t0 = time.monotonic()
-        with self._http_client(timeout, client_factory=httpx.Client) as client:
+        with self._pooled_client(timeout) as client:
             resp = client.post(url, json=payload, headers=headers)
             try:
                 resp.raise_for_status()
@@ -583,7 +655,7 @@ class OpenAPIProvider(BaseProvider):
         )
         headers = self._build_headers()
 
-        with self._http_client(timeout, client_factory=httpx.Client) as client:
+        with self._pooled_client(timeout) as client:
             with client.stream("POST", url, json=payload, headers=headers) as resp:
                 status = getattr(resp, "status_code", 200)
                 if isinstance(status, int) and status >= 400:
@@ -734,7 +806,7 @@ class OpenAPIProvider(BaseProvider):
         headers = self._build_headers()
         headers.pop("Content-Type", None)
         timeout = float(self.config.get("timeout", 10.0))
-        with self._http_client(timeout, client_factory=httpx.Client) as client:
+        with self._pooled_client(timeout) as client:
             resp = client.get(url, headers=headers)
             resp.raise_for_status()
             data = resp.json()
@@ -768,7 +840,7 @@ class OpenAPIProvider(BaseProvider):
                     provider_name=self.__class__.__name__,
                     state=ModelState.WARM,
                 )
-        except Exception as ex:  # noqa: F841
+        except Exception:
             logger.debug("providers.openapi.get_telemetry_error", exc_info=True)
         return ModelTelemetry(
             model_id=model_name,

@@ -57,6 +57,7 @@ _KIND_TO_CLASS: dict[str, str] = {
     "slm_intent": "SLMIntentAnalyzer",
     "onnx_vector": "ONNXVectorAnalyzer",
     "edge_complexity": "EdgeComplexityScorer",
+    "keyword_fastpath": "KeywordFastClassifier",
     # "moe_ranking" is handled remotely by broker — not instantiated locally
 }
 
@@ -177,8 +178,27 @@ class AnalyzerRegistry:
             if edge_scorer is not None:
                 pipeline.add_pre_filter(edge_scorer)
 
-        # ── Stage 2: ONNX vector classifier (if available) ───────────
+        # ── Stage 2: Keyword fast-path classifier (priority=150) ─────
+        if pipeline_cfg.get("keyword_fastpath_enabled", True):
+            kw_clf = self._analyzers.get("keyword-fastpath")
+            if kw_clf is None:
+                from aurarouter.analyzers.keyword_fastpath import KeywordFastClassifier
+                kw_clf = KeywordFastClassifier(
+                    config=self._config,
+                    confidence_threshold=threshold,
+                )
+                self.register(kw_clf)
+            pipeline.add_classifier(kw_clf)
+
+        # ── Stage 2: ONNX vector classifier (priority=100) ───────────
         onnx_clf = self._analyzers.get("onnx-vector")
+        if onnx_clf is None and intent_registry is not None:
+            try:
+                from aurarouter.analyzers.onnx_vector import ONNXVectorAnalyzer
+                onnx_clf = ONNXVectorAnalyzer(intent_registry=intent_registry)
+                self.register(onnx_clf)
+            except Exception as exc:
+                logger.debug("Could not auto-register ONNXVectorAnalyzer: %s", exc)
         if onnx_clf is not None:
             pipeline.add_classifier(onnx_clf)
 
@@ -242,6 +262,14 @@ class AnalyzerRegistry:
                 return EdgeComplexityScorer(
                     simple_ceiling=cfg.get("simple_ceiling", 3),
                     complex_floor=cfg.get("complex_floor", 7),
+                )
+
+            elif analyzer_kind == "keyword_fastpath":
+                from aurarouter.analyzers.keyword_fastpath import KeywordFastClassifier
+                pipeline_cfg = self._config.get_pipeline_config()
+                return KeywordFastClassifier(
+                    config=self._config,
+                    confidence_threshold=pipeline_cfg.get("confidence_threshold", 0.85),
                 )
 
         except Exception as exc:

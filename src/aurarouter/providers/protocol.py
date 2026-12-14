@@ -40,10 +40,40 @@ ALL_TOOLS: set[str] = REQUIRED_TOOLS | OPTIONAL_TOOLS
 # Envelope keys for cross-MCP telemetry & typed error propagation (v2.0 §3.4)
 RATE_LIMIT_ENVELOPE_KEY: str = "rate_limit"
 TTFT_ENVELOPE_KEY: str = "ttft_s"
+CACHED_INPUT_TOKENS_KEY: str = "cached_input_tokens"
+CACHE_CREATION_TOKENS_KEY: str = "cache_creation_tokens"
+REASONING_TOKENS_KEY: str = "reasoning_tokens"
 ERROR_TYPE_KEY: str = "error_type"
 ERROR_TYPE_RATE_LIMIT: str = "rate_limit_exceeded"
 ERROR_TYPE_CONTEXT_LENGTH: str = "context_length_exceeded"
 ERROR_TYPE_TRANSIENT: str = "provider_transient_error"
+
+# Optional request argument keys for provider.generate / provider.generate_with_history
+JSON_MODE_ARG: str = "json_mode"
+RESPONSE_SCHEMA_ARG: str = "response_schema"
+IMAGES_ARG: str = "images"
+PROMPT_CACHE_KEY_ARG: str = "prompt_cache_key"
+
+OPTIONAL_GENERATE_ARGS: frozenset[str] = frozenset(
+    {
+        JSON_MODE_ARG,
+        RESPONSE_SCHEMA_ARG,
+        IMAGES_ARG,
+        PROMPT_CACHE_KEY_ARG,
+    }
+)
+
+USAGE_ENVELOPE_KEYS: frozenset[str] = frozenset(
+    {
+        "input_tokens",
+        "output_tokens",
+        CACHED_INPUT_TOKENS_KEY,
+        CACHE_CREATION_TOKENS_KEY,
+        REASONING_TOKENS_KEY,
+        TTFT_ENVELOPE_KEY,
+        RATE_LIMIT_ENVELOPE_KEY,
+    }
+)
 
 
 # ---------------------------------------------------------------------------
