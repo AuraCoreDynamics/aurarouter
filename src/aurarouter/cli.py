@@ -1415,6 +1415,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Deployment environment to start in (default: local).",
     )
 
+    # ---- mcp subcommand ----
+    subparsers.add_parser(
+        "mcp",
+        help="Start AuraRouter MCP stdio server for agent harnesses.",
+    )
+
     # ---- serve-ipc subcommand ----
     ipc_parser = subparsers.add_parser(
         "serve-ipc",
@@ -1695,19 +1701,52 @@ def main() -> None:
             server.stop()
         return
 
-    # ---- Default: run MCP server ----
-    from aurarouter.config import ConfigLoader
-    from aurarouter.server import create_mcp_server
+    # ---- mcp subcommand ----
+    if args.command == "mcp":
+        from aurarouter.config import ConfigLoader
+        from aurarouter.server import create_mcp_server
 
-    try:
-        config = ConfigLoader(config_path=args.config)
-    except FileNotFoundError:
-        print(
-            "No configuration file found.\n"
-            "Run 'aurarouter --install' to create one, or\n"
-            "run 'aurarouter gui' to configure interactively."
-        )
-        sys.exit(1)
+        try:
+            config = ConfigLoader(config_path=args.config)
+        except FileNotFoundError:
+            print(
+                "No configuration file found.\n"
+                "Run 'aurarouter --install' to create one, or\n"
+                "run 'aurarouter gui' to configure interactively."
+            )
+            sys.exit(1)
 
-    mcp = create_mcp_server(config)
-    mcp.run()
+        mcp = create_mcp_server(config)
+        mcp.run()
+        return
+
+    # ---- Default: interactive shell (use '?' or '--help' for CLI help) ----
+    import shlex
+
+    print("AuraRouter interactive shell. Type 'help' or '?' for commands, 'exit' to quit.")
+    while True:
+        try:
+            line = input("aurarouter> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not line:
+            continue
+        if line in {"exit", "quit"}:
+            break
+        if line in {"help", "?"}:
+            parser.print_help()
+            continue
+        try:
+            sub_argv = shlex.split(line)
+        except ValueError as exc:
+            print(f"Parse error: {exc}")
+            continue
+        old_argv = sys.argv
+        try:
+            sys.argv = [old_argv[0], *sub_argv]
+            main()
+        except SystemExit:
+            pass
+        finally:
+            sys.argv = old_argv

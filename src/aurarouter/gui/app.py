@@ -151,3 +151,7 @@ def main() -> None:
     )
 
     launch_gui(context, config_path=args.config)
+
+
+if __name__ == "__main__":
+    main()
