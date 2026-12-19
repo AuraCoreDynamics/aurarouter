@@ -53,6 +53,16 @@ class BinaryManager:
         """Return the llama-server binary filename for this OS."""
         return "llama-server.exe" if sys.platform == "win32" else "llama-server"
 
+    @staticmethod
+    def _resolve_sidecar_binary_path(
+        module: object | None, spec: object, plat: str, binary_name: str
+    ) -> Path:
+        """Resolve a sidecar binary via ``module.get_bin_dir()`` with legacy path fallback."""
+        get_bin_dir = getattr(module, "get_bin_dir", None) if module is not None else None
+        if callable(get_bin_dir):
+            return Path(get_bin_dir()) / binary_name
+        return Path(getattr(spec, "origin")).parent / "bin" / plat / binary_name
+
     @classmethod
     def get_discovered_backends(cls) -> list[dict]:
         """Scan and return all discovered backend packages with their metadata and diagnostics."""
@@ -71,12 +81,13 @@ class BinaryManager:
                     if not spec or not spec.origin:
                         continue
 
+                    module = importlib.import_module(pkg_name)
                     diag_mod = importlib.import_module(f"{pkg_name}.diagnostics")
                     meta_mod = importlib.import_module(f"{pkg_name}.metadata")
 
                     diag = diag_mod.run_diagnostic()
                     meta = meta_mod.METADATA
-                    bin_path = Path(spec.origin).parent / "bin" / plat / binary_name
+                    bin_path = cls._resolve_sidecar_binary_path(module, spec, plat, binary_name)
 
                     discovered.append(
                         {
@@ -157,12 +168,13 @@ class BinaryManager:
                     if cached_pkg in current_packages:
                         spec = importlib.util.find_spec(cached_pkg)
                         if spec and spec.origin:
-                            pkg_path = Path(spec.origin).parent
                             plat = cls.detect_platform()
-                            bin_path = pkg_path / "bin" / plat / binary_name
+                            module = importlib.import_module(cached_pkg)
+                            bin_path = cls._resolve_sidecar_binary_path(
+                                module, spec, plat, binary_name
+                            )
                             if cls.validate_binary(bin_path):
                                 # Load the backend environment
-                                module = importlib.import_module(cached_pkg)
                                 if hasattr(module, "setup_runtime_environment"):
                                     module.setup_runtime_environment()
 
@@ -214,7 +226,7 @@ class BinaryManager:
                         score = 50
 
                 # If it passed basic binary check
-                bin_path = Path(spec.origin).parent / "bin" / plat / binary_name
+                bin_path = cls._resolve_sidecar_binary_path(module, spec, plat, binary_name)
                 if cls.validate_binary(bin_path):
                     discovered_backends.append(
                         {

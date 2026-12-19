@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import io
+import json
 import logging
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -18,8 +21,11 @@ from typing import Any
 
 _EXTRACT_MARKER = ".aurarouter_extracted"
 _EXTRACT_LOCK = ".aurarouter_extract.lock"
+_STALE_LOCK_SECONDS = 300.0
+_HASH_CHUNK_BYTES = 1024 * 1024
 _THREAD_LOCKS_GUARD = threading.Lock()
 _THREAD_LOCKS: dict[Path, threading.Lock] = {}
+_DLL_DIR_HANDLES: dict[str, Any] = {}
 
 
 def get_backend_logger(name: str) -> logging.Logger:
@@ -70,12 +76,92 @@ def _is_dir_writable(path: Path) -> bool:
         return False
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(_HASH_CHUNK_BYTES)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _archive_signature(single_archive: Path, chunks: Sequence[Path]) -> str:
+    """Compute a deterministic content signature immune to ``mtime`` churn."""
     if single_archive.exists():
-        stat = single_archive.stat()
-        return f"single:{single_archive.name}:{stat.st_size}:{int(stat.st_mtime)}"
-    parts = [f"{c.name}:{c.stat().st_size}:{int(c.stat().st_mtime)}" for c in chunks]
-    return "chunks:" + "|".join(parts)
+        entries = [
+            [single_archive.name, single_archive.stat().st_size, _sha256_file(single_archive)]
+        ]
+        return json.dumps({"kind": "single", "entries": entries}, separators=(",", ":"))
+    entries = [[c.name, c.stat().st_size, _sha256_file(c)] for c in chunks]
+    return json.dumps({"kind": "chunks", "entries": entries}, separators=(",", ":"))
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        kernel32 = getattr(ctypes, "windll", None)
+        if kernel32 is not None and hasattr(kernel32, "kernel32"):
+            process_query_limited_information = 0x1000
+            handle = kernel32.kernel32.OpenProcess(process_query_limited_information, False, pid)
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong()
+                if kernel32.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    still_active = 259
+                    return exit_code.value == still_active
+                return True
+            finally:
+                kernel32.kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _is_lock_stale(lock_path: Path, now: float | None = None) -> bool:
+    current_ts = time.time() if now is None else now
+    try:
+        raw = lock_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return False
+
+    if not raw:
+        try:
+            age = current_ts - lock_path.stat().st_mtime
+            return age > _STALE_LOCK_SECONDS
+        except OSError:
+            return False
+
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        try:
+            age = current_ts - lock_path.stat().st_mtime
+            return age > _STALE_LOCK_SECONDS
+        except OSError:
+            return False
+
+    if not isinstance(payload, dict):
+        return False
+
+    lock_ts = payload.get("ts")
+    if isinstance(lock_ts, (int, float)) and (current_ts - float(lock_ts)) > _STALE_LOCK_SECONDS:
+        return True
+
+    lock_pid = payload.get("pid")
+    if isinstance(lock_pid, int) and lock_pid > 0 and not _is_pid_alive(lock_pid):
+        return True
+
+    return False
 
 
 class _ChunkedReader(io.RawIOBase):
@@ -117,11 +203,30 @@ def _acquire_file_lock(lock_path: Path, timeout_s: float = 120.0) -> int:
     deadline = time.monotonic() + timeout_s
     while True:
         try:
-            return os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
         except FileExistsError:
+            if _is_lock_stale(lock_path):
+                try:
+                    lock_path.unlink(missing_ok=True)
+                    continue
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out reclaiming stale extraction lock: {lock_path}"
+                        )
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Timed out waiting for extraction lock: {lock_path}")
             time.sleep(0.05)
+            continue
+
+        meta = json.dumps({"pid": os.getpid(), "ts": time.time()}).encode("utf-8")
+        try:
+            os.write(fd, meta)
+        except OSError:
+            os.close(fd)
+            lock_path.unlink(missing_ok=True)
+            raise
+        return fd
 
 
 def _release_file_lock(fd: int, lock_path: Path) -> None:
@@ -132,6 +237,25 @@ def _release_file_lock(fd: int, lock_path: Path) -> None:
             lock_path.unlink(missing_ok=True)
         except OSError:
             pass
+
+
+def _clear_extracted_files(target_dir: Path) -> None:
+    """Remove previously extracted binaries/DLLs while preserving payload archives and locks."""
+    for entry in list(target_dir.iterdir()):
+        name = entry.name
+        if name == _EXTRACT_LOCK or name == _EXTRACT_MARKER:
+            continue
+        if name == "payload.tar.gz" or name.startswith("payload.tar.gz."):
+            continue
+        if name.endswith(".tmp") and name.startswith(_EXTRACT_MARKER):
+            continue
+        try:
+            if entry.is_symlink() or entry.is_file():
+                entry.unlink()
+            elif entry.is_dir():
+                shutil.rmtree(entry)
+        except OSError:
+            raise
 
 
 def _extract_archive(
@@ -156,6 +280,18 @@ def _extract_archive(
         reader.close()
 
 
+def _is_extraction_ready(target_dir: Path, binary_name: str, signature: str) -> bool:
+    if not (target_dir / binary_name).exists():
+        return False
+    marker = target_dir / _EXTRACT_MARKER
+    if not marker.exists():
+        return False
+    try:
+        return marker.read_text(encoding="utf-8").strip() == signature
+    except OSError:
+        return False
+
+
 def ensure_extracted(bin_dir: Path, package_name: str, plat: str) -> Path:
     """Extract ``payload.tar.gz`` or chunked ``payload.tar.gz.00+`` safely and atomically.
 
@@ -164,14 +300,16 @@ def ensure_extracted(bin_dir: Path, package_name: str, plat: str) -> Path:
     """
     logger = get_backend_logger(package_name)
     binary_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
-    if (bin_dir / binary_name).exists():
-        return bin_dir
 
     single_archive = bin_dir / "payload.tar.gz"
     chunks = sorted(bin_dir.glob("payload.tar.gz.[0-9][0-9]"))
-    if not single_archive.exists() and not chunks:
+    has_payload = single_archive.exists() or bool(chunks)
+
+    if not has_payload:
         return bin_dir
 
+    # Always compute the deterministic content signature first so stale/partial
+    # binaries are never trusted blindly.
     signature = _archive_signature(single_archive, chunks)
     target_dir = (
         bin_dir
@@ -182,22 +320,20 @@ def ensure_extracted(bin_dir: Path, package_name: str, plat: str) -> Path:
 
     thread_lock = _get_thread_lock(target_dir)
     with thread_lock:
-        marker = target_dir / _EXTRACT_MARKER
-        if (target_dir / binary_name).exists():
-            if not marker.exists() or marker.read_text(encoding="utf-8").strip() == signature:
-                return target_dir
+        if _is_extraction_ready(target_dir, binary_name, signature):
+            return target_dir
 
         lock_path = target_dir / _EXTRACT_LOCK
         fd = _acquire_file_lock(lock_path)
         try:
-            if (target_dir / binary_name).exists():
-                if not marker.exists() or marker.read_text(encoding="utf-8").strip() == signature:
-                    return target_dir
+            if _is_extraction_ready(target_dir, binary_name, signature):
+                return target_dir
 
+            _clear_extracted_files(target_dir)
             _extract_archive(single_archive, chunks, target_dir, logger)
             tmp_marker = target_dir / f"{_EXTRACT_MARKER}.{os.getpid()}.tmp"
             tmp_marker.write_text(signature, encoding="utf-8")
-            os.replace(tmp_marker, marker)
+            os.replace(tmp_marker, target_dir / _EXTRACT_MARKER)
         finally:
             _release_file_lock(fd, lock_path)
 
@@ -224,8 +360,9 @@ def setup_backend_runtime_environment(bin_dir: Path) -> None:
     resolved = str(bin_dir)
 
     if sys.platform == "win32" and hasattr(os, "add_dll_directory") and bin_dir.exists():
-        logger.debug("Adding DLL directory: %s", resolved)
-        os.add_dll_directory(resolved)
+        if resolved not in _DLL_DIR_HANDLES:
+            logger.debug("Adding DLL directory: %s", resolved)
+            _DLL_DIR_HANDLES[resolved] = os.add_dll_directory(resolved)
 
     current_path = os.environ.get("PATH", "")
     path_parts = current_path.split(os.pathsep) if current_path else []

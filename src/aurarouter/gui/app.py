@@ -7,12 +7,16 @@ try:
     from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication
 
+    HAS_GUI = True
+except ImportError as exc:
+    missing = (exc.name or "").split(".")[0]
+    if missing not in ("PySide6", "shiboken6"):
+        raise
+    HAS_GUI = False
+
+if HAS_GUI:
     from aurarouter.gui.environment import EnvironmentContext
     from aurarouter.gui.main_window import AuraRouterWindow
-
-    HAS_GUI = True
-except ImportError:
-    HAS_GUI = False
 # ── /TG3 ──
 
 

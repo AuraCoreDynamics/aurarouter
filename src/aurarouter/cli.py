@@ -1570,7 +1570,11 @@ def main() -> None:
     if args.command == "gui":
         from aurarouter.gui_backend import resolve_gui_backend
 
-        resolve_gui_backend()
+        try:
+            resolve_gui_backend()
+        except NotImplementedError as exc:
+            print(str(exc))
+            raise SystemExit(1) from None
         try:
             from aurarouter.gui.app import HAS_GUI, _create_context, launch_gui
         except ImportError as exc:

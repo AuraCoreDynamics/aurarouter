@@ -183,3 +183,143 @@ def test_sidecar_packages_delegate_to_backend_runtime(
     importlib.import_module(f"{pkg_name}.logging")
     diag_mod = importlib.import_module(f"{pkg_name}.diagnostics")
     assert callable(diag_mod.run_diagnostic)
+
+
+def test_ensure_extracted_replaces_stale_binary_on_payload_change(tmp_path: Path) -> None:
+    bin_dir = tmp_path / "bin" / "win-x64"
+    bin_dir.mkdir(parents=True)
+    binary = _expected_binary_name()
+    archive = bin_dir / "payload.tar.gz"
+    archive.write_bytes(_build_tar_gz_bytes(binary, b"arch-sm80-v1"))
+
+    backend_runtime.ensure_extracted(bin_dir, "aurarouter-cuda12", "win-x64")
+    assert (bin_dir / binary).read_bytes() == b"arch-sm80-v1"
+    # Simulate an old leftover DLL from the previous architecture build.
+    stale_dll = bin_dir / "old_sm80_only.dll"
+    stale_dll.write_bytes(b"stale")
+
+    # Replace archive with new payload (different content -> different SHA-256).
+    archive.write_bytes(_build_tar_gz_bytes(binary, b"arch-sm90-v2"))
+    backend_runtime.ensure_extracted(bin_dir, "aurarouter-cuda12", "win-x64")
+    assert (bin_dir / binary).read_bytes() == b"arch-sm90-v2"
+    assert not stale_dll.exists()
+
+
+def test_ensure_extracted_recovers_from_partial_extraction_without_marker(
+    tmp_path: Path,
+) -> None:
+    bin_dir = tmp_path / "bin" / "win-x64"
+    bin_dir.mkdir(parents=True)
+    binary = _expected_binary_name()
+    (bin_dir / "payload.tar.gz").write_bytes(_build_tar_gz_bytes(binary, b"good-binary"))
+    # Pre-create truncated binary with NO .aurarouter_extracted marker.
+    (bin_dir / binary).write_bytes(b"partial-corrupt")
+
+    backend_runtime.ensure_extracted(bin_dir, "aurarouter-cuda13", "win-x64")
+    assert (bin_dir / binary).read_bytes() == b"good-binary"
+    assert (bin_dir / backend_runtime._EXTRACT_MARKER).exists()
+
+
+def test_stale_lockfile_reclaimed_without_timeout(tmp_path: Path) -> None:
+    import json
+    import time
+
+    lock_path = tmp_path / backend_runtime._EXTRACT_LOCK
+    # Dead PID + expired timestamp.
+    lock_path.write_text(
+        json.dumps({"pid": 999999999, "ts": time.time() - 600.0}),
+        encoding="utf-8",
+    )
+
+    fd = backend_runtime._acquire_file_lock(lock_path, timeout_s=2.0)
+    try:
+        meta = json.loads(lock_path.read_text(encoding="utf-8"))
+        assert meta["pid"] > 0
+        assert meta["ts"] > time.time() - 10.0
+    finally:
+        backend_runtime._release_file_lock(fd, lock_path)
+    assert not lock_path.exists()
+
+
+def test_binary_manager_discovers_payload_only_and_readonly_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.metadata
+    import importlib.util
+    import types
+
+    from aurarouter.runtime.binary_manager import BinaryManager
+
+    plat = BinaryManager.detect_platform()
+    binary = BinaryManager._binary_name()
+    pkg_dir = tmp_path / "site_packages" / "aurarouter_fake_cuda"
+    payload_dir = pkg_dir / "bin" / plat
+    payload_dir.mkdir(parents=True)
+    (payload_dir / "payload.tar.gz").write_bytes(
+        _build_tar_gz_bytes(binary, b"extracted-sidecar-bin")
+    )
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setattr(backend_runtime, "_is_dir_writable", lambda p: False)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+    fake_mod = types.ModuleType("aurarouter_fake_cuda")
+    fake_mod.get_bin_dir = lambda: backend_runtime.ensure_extracted(
+        payload_dir, "aurarouter-fake-cuda", plat
+    )
+    fake_mod.setup_runtime_environment = lambda: None
+
+    fake_diag = types.ModuleType("aurarouter_fake_cuda.diagnostics")
+    fake_diag.run_diagnostic = lambda: {
+        "gpu_present": True,
+        "dll_load_status": "Success",
+    }
+    fake_meta = types.ModuleType("aurarouter_fake_cuda.metadata")
+    fake_meta.METADATA = {
+        "package_name": "aurarouter-fake-cuda",
+        "flavor": "CUDA 13.1",
+        "compute_type": "GPU (NVIDIA)",
+    }
+
+    class _FakeDist:
+        metadata = {"Name": "aurarouter-fake-cuda"}
+        version = "0.5.13171"
+
+    class _FakeSpec:
+        origin = str(pkg_dir / "__init__.py")
+
+    real_import = importlib.import_module
+    real_find_spec = importlib.util.find_spec
+
+    def _fake_import(name: str, package: str | None = None):
+        if name == "aurarouter_fake_cuda":
+            return fake_mod
+        if name == "aurarouter_fake_cuda.diagnostics":
+            return fake_diag
+        if name == "aurarouter_fake_cuda.metadata":
+            return fake_meta
+        return real_import(name, package)
+
+    def _fake_spec(name: str, package: str | None = None):
+        if name == "aurarouter_fake_cuda":
+            return _FakeSpec()
+        return real_find_spec(name, package)
+
+    monkeypatch.setattr(importlib.metadata, "distributions", lambda: [_FakeDist()])
+    monkeypatch.setattr(importlib, "import_module", _fake_import)
+    monkeypatch.setattr(importlib.util, "find_spec", _fake_spec)
+    monkeypatch.setattr(BinaryManager, "validate_binary", classmethod(lambda cls, p: Path(p).exists()))
+
+    discovered = BinaryManager.get_discovered_backends()
+    assert len(discovered) == 1
+    assert discovered[0]["name"] == "aurarouter_fake_cuda"
+    assert discovered[0]["is_valid"] is True
+
+    expected_extracted = (
+        fake_home / ".auracore" / "aurarouter" / "bin" / "aurarouter-fake-cuda" / plat / binary
+    )
+    assert expected_extracted.exists()
+    resolved = BinaryManager.resolve_server_binary()
+    assert resolved == expected_extracted.resolve()
+

@@ -48,7 +48,7 @@ class TestDownloadModel:
 
 
 class TestMcpServer:
-    """Verify default mode creates and runs the MCP server."""
+    """Verify mcp subcommand creates and runs the MCP server."""
 
     def test_default_runs_mcp(self):
         mock_mcp = MagicMock()
@@ -56,7 +56,7 @@ class TestMcpServer:
             patch("aurarouter.config.ConfigLoader") as MockCfg,
             patch("aurarouter.server.create_mcp_server", return_value=mock_mcp),
         ):
-            _run_cli("--config", "auraconfig.yaml")
+            _run_cli("--config", "auraconfig.yaml", "mcp")
         MockCfg.assert_called_once_with(config_path="auraconfig.yaml")
         mock_mcp.run.assert_called_once()
 
@@ -69,7 +69,7 @@ class TestMcpServer:
             ),
             pytest.raises(SystemExit) as exc_info,
         ):
-            _run_cli()
+            _run_cli("mcp")
 
         assert exc_info.value.code == 1
         captured = capsys.readouterr()
