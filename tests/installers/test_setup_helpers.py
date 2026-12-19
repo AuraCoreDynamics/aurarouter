@@ -187,9 +187,9 @@ class TestDetectCloudProviders:
         assert len(providers) == 2
 
     def test_gemini_installed(self):
-        """aurarouter-gemini in distributions => gemini.installed=True."""
+        """google-genai in distributions => gemini.installed=True."""
         mock_gemini = MagicMock()
-        mock_gemini.metadata = {"Name": "aurarouter-gemini"}
+        mock_gemini.metadata = {"Name": "google-genai"}
         mock_other = MagicMock()
         mock_other.metadata = {"Name": "requests"}
 

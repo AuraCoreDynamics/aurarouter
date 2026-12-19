@@ -57,15 +57,15 @@ class TestProviderMetadata:
 
     def test_full_fields(self):
         meta = ProviderMetadata(
-            name="gemini",
+            name="my-provider",
             provider_type="mcp",
             version="0.2.0",
-            description="Google Gemini provider",
-            command=["python", "-m", "aurarouter_gemini.server"],
+            description="Example external MCP provider",
+            command=["python", "-m", "my_provider_pkg.server"],
             requires_config=["api_key"],
             homepage="https://example.com",
         )
-        assert meta.command == ["python", "-m", "aurarouter_gemini.server"]
+        assert meta.command == ["python", "-m", "my_provider_pkg.server"]
         assert meta.requires_config == ["api_key"]
         assert meta.homepage == "https://example.com"
 

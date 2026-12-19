@@ -256,25 +256,23 @@ class TestStatelessTraceLoggerAndCrossRepoParity:
             assert set(p_meta["tools_exposed"]) == ALL_TOOLS, plugin_name
             assert CACHED_INPUT_TOKENS_KEY in p_meta["response_keys"], plugin_name
 
-    def test_openai_plugin_model_cache_rates_match_builtin_pricing(self) -> None:
-        import importlib.util
-
-        openai_models_file = (
-            Path(__file__).resolve().parents[3]
-            / "aurarouter-openai"
-            / "src"
-            / "aurarouter_openai"
-            / "models.py"
-        )
-        spec = importlib.util.spec_from_file_location("aurarouter_openai_models_check", openai_models_file)
-        assert spec is not None and spec.loader is not None
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-
-        for entry in mod.OPENAI_MODELS:
-            mid = entry["model_id"]
-            assert entry["cache_read_per_1m"] == pytest.approx(0.50 * entry["cost_per_1m_input"]), mid
-            assert mid in _BUILTIN_PRICES
-            assert _BUILTIN_PRICES[mid].cache_read_per_million == pytest.approx(
-                entry["cache_read_per_1m"]
+    def test_builtin_openai_cache_rates_are_half_input_rate(self) -> None:
+        openai_models = [
+            "gpt-5",
+            "gpt-5-mini",
+            "gpt-4.1",
+            "gpt-4.1-mini",
+            "gpt-4.1-nano",
+            "gpt-4o",
+            "gpt-4o-mini",
+            "o3",
+            "o4-mini",
+            "o3-mini",
+            "o1",
+        ]
+        for mid in openai_models:
+            assert mid in _BUILTIN_PRICES, mid
+            entry = _BUILTIN_PRICES[mid]
+            assert entry.cache_read_per_million == pytest.approx(
+                0.50 * entry.input_per_million
             ), mid

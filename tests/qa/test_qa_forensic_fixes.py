@@ -400,12 +400,15 @@ class Test2_3_ConfigSchemaValidation:
 
 
 class Test2_4_CanonicalVendorResolution:
-    """2.4: Canonical vendor resolution for MCP and cloud endpoints."""
+    """2.4: Canonical vendor resolution for native and cloud endpoints."""
 
     def test_canonical_vendor_resolution(self):
-        assert resolve_canonical_vendor("claude-3-5-sonnet", {"provider": "mcp", "endpoint": "http://aurarouter-claude:8000"}) == "anthropic"
-        assert resolve_canonical_vendor("gemini-2.5-flash", {"provider": "mcp", "endpoint": "http://aurarouter-gemini:8000"}) == "google"
-        assert resolve_canonical_vendor("gpt-4o", {"provider": "mcp", "endpoint": "http://aurarouter-openai:8000"}) == "openai"
+        assert resolve_canonical_vendor("claude-3-5-sonnet", {"provider": "claude"}) == "anthropic"
+        assert resolve_canonical_vendor("gemini-2.5-flash", {"provider": "gemini"}) == "google"
+        assert resolve_canonical_vendor("gpt-4o", {"provider": "openai"}) == "openai"
+        assert resolve_canonical_vendor("claude-3-5-sonnet", {"provider": "openapi", "endpoint": "https://api.anthropic.com/v1"}) == "anthropic"
+        assert resolve_canonical_vendor("gemini-2.5-flash", {"provider": "openapi", "endpoint": "https://generativelanguage.googleapis.com/v1"}) == "google"
+        assert resolve_canonical_vendor("gpt-4o", {"provider": "openapi", "endpoint": "https://api.openai.com/v1"}) == "openai"
         assert resolve_canonical_vendor("azure-gpt4", {"provider": "openapi", "endpoint": "https://my-app.openai.azure.com"}) == "azure_openai"
         # Local vLLM/OpenAPI remains openapi
         assert resolve_canonical_vendor("local-llama", {"provider": "openapi", "endpoint": "http://localhost:8000/v1"}) == "openapi"

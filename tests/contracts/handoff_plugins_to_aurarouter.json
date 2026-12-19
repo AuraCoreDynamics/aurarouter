@@ -31,7 +31,7 @@
     "provider_transient_error"
   ],
   "plugins": {
-    "aurarouter-claude": {
+    "claude": {
       "tools_exposed": [
         "provider.generate",
         "provider.list_models",
@@ -54,7 +54,7 @@
       "lazy_server_init": true,
       "prefix_cache_mechanism": "ephemeral_cache_control_4096_chars"
     },
-    "aurarouter-gemini": {
+    "gemini": {
       "tools_exposed": [
         "provider.generate",
         "provider.list_models",
@@ -77,7 +77,7 @@
       "lazy_server_init": true,
       "prefix_cache_mechanism": "native_system_instruction_and_role_coalescing"
     },
-    "aurarouter-openai": {
+    "openai": {
       "tools_exposed": [
         "provider.generate",
         "provider.generate_with_history",
@@ -101,7 +101,7 @@
       "model_catalog_cache_key": "cache_read_per_1m",
       "cache_read_multiplier": 0.5
     },
-    "aurarouter-antigravity": {
+    "antigravity": {
       "tools_exposed": [
         "provider.generate",
         "provider.generate_with_history",

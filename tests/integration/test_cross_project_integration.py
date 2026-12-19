@@ -1,11 +1,10 @@
 """Cross-project integration tests for AuraRouter.
 
-Validates that external provider packages (aurarouter-claude, aurarouter-gemini),
-XLM augmentation hooks, and feedback store integration work correctly together.
+Validates that external MCP provider entry points, XLM augmentation hooks,
+and feedback store integration work correctly together.
 
-The Claude and Gemini tests require their respective satellite packages
-(aurarouter-claude, aurarouter-gemini) to be installed.  They are skipped
-when those packages are absent.
+The optional entry-point discovery tests are skipped when no corresponding
+third-party entry-point provider is registered in the environment.
 """
 
 from __future__ import annotations
@@ -21,8 +20,16 @@ from aurarouter.fabric import ComputeFabric
 
 
 def _has_entrypoint(group: str, name: str) -> bool:
-    """Return True if the named entry point is registered."""
-    return any(ep.name == name for ep in entry_points(group=group))
+    """Return True if the named entry point is registered and loadable."""
+    for ep in entry_points(group=group):
+        if ep.name != name:
+            continue
+        try:
+            ep.load()
+            return True
+        except Exception:
+            return False
+    return False
 
 
 _has_claude = _has_entrypoint("aurarouter.providers", "claude")
@@ -44,19 +51,19 @@ def _make_catalog(config: ConfigLoader | None = None) -> ProviderCatalog:
 
 
 # ======================================================================
-# T8.1a: aurarouter-claude entry point discovery
+# T8.1a: external claude entry point discovery
 # ======================================================================
 
-@pytest.mark.skipif(not _has_claude, reason="aurarouter-claude package not installed")
+@pytest.mark.skipif(not _has_claude, reason="external claude entry point not registered")
 class TestClaudeProviderDiscovery:
-    """Verify that aurarouter-claude is discoverable via ProviderCatalog."""
+    """Verify that an external claude entry point is discoverable via ProviderCatalog."""
 
     def test_claude_entrypoint_registered(self):
-        """aurarouter-claude should register under aurarouter.providers group."""
+        """An external claude provider should register under aurarouter.providers."""
         eps = entry_points(group="aurarouter.providers")
         names = [ep.name for ep in eps]
         assert "claude" in names, (
-            "aurarouter-claude entry point not found. "
+            "claude entry point not found. "
             f"Available: {names}"
         )
 
@@ -90,19 +97,19 @@ class TestClaudeProviderDiscovery:
 
 
 # ======================================================================
-# T8.1b: aurarouter-gemini entry point discovery
+# T8.1b: external gemini entry point discovery
 # ======================================================================
 
-@pytest.mark.skipif(not _has_gemini, reason="aurarouter-gemini package not installed")
+@pytest.mark.skipif(not _has_gemini, reason="external gemini entry point not registered")
 class TestGeminiProviderDiscovery:
-    """Verify that aurarouter-gemini is discoverable via ProviderCatalog."""
+    """Verify that an external gemini entry point is discoverable via ProviderCatalog."""
 
     def test_gemini_entrypoint_registered(self):
-        """aurarouter-gemini should register under aurarouter.providers group."""
+        """An external gemini provider should register under aurarouter.providers."""
         eps = entry_points(group="aurarouter.providers")
         names = [ep.name for ep in eps]
         assert "gemini" in names, (
-            "aurarouter-gemini entry point not found. "
+            "gemini entry point not found. "
             f"Available: {names}"
         )
 

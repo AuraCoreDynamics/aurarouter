@@ -139,15 +139,15 @@ def detect_ollama() -> dict:
 
 
 def detect_cloud_providers() -> list[dict]:
-    """Check which cloud provider packages are installed.
+    """Check which built-in cloud provider SDK extras are installed.
 
     Returns:
-        [{"name": "gemini", "package": "aurarouter-gemini", "installed": bool,
+        [{"name": "gemini", "package": "google-genai", "installed": bool,
           "display_name": "Google Gemini"}, ...]
     """
     providers = [
-        {"name": "gemini", "package": "aurarouter-gemini", "display_name": "Google Gemini"},
-        {"name": "claude", "package": "aurarouter-claude", "display_name": "Anthropic Claude"},
+        {"name": "gemini", "package": "google-genai", "display_name": "Google Gemini"},
+        {"name": "claude", "package": "anthropic", "display_name": "Anthropic Claude"},
     ]
 
     installed_packages = {dist.metadata["Name"] for dist in importlib.metadata.distributions()}

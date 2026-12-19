@@ -148,17 +148,16 @@ def resolve_canonical_vendor(
 
     endpoint = str(cfg.get("mcp_endpoint") or cfg.get("endpoint") or "").strip().lower()
     if endpoint:
-        if "api.anthropic.com" in endpoint or "aurarouter-claude" in endpoint:
+        if "api.anthropic.com" in endpoint:
             res = "anthropic"
         elif (
             "generativelanguage.googleapis.com" in endpoint
-            or "aurarouter-gemini" in endpoint
             or "aiplatform.googleapis.com" in endpoint
         ):
             res = "google"
         elif ".openai.azure.com" in endpoint or ".cognitiveservices.azure.com" in endpoint:
             res = "azure_openai"
-        elif "api.openai.com" in endpoint or "aurarouter-openai" in endpoint:
+        elif "api.openai.com" in endpoint:
             res = "openai"
         else:
             res = None

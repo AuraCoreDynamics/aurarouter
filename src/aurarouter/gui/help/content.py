@@ -344,16 +344,19 @@ AuraRouter ships with three built-in providers:</p>
     completions API.</td></tr>
 </table>
 
-<p>For proprietary cloud models, install an <b>external provider
-package</b>:</p>
+<p>For proprietary cloud models, install the corresponding built-in
+optional extra:</p>
 <ul>
-  <li><code>pip install aurarouter-claude</code> &mdash; Anthropic Claude</li>
-  <li><code>pip install aurarouter-gemini</code> &mdash; Google Gemini</li>
+  <li><code>pip install aurarouter[claude]</code> &mdash; Anthropic Claude</li>
+  <li><code>pip install aurarouter[gemini]</code> &mdash; Google Gemini</li>
+  <li><code>pip install aurarouter[openai]</code> &mdash; OpenAI / Azure OpenAI</li>
+  <li><code>pip install aurarouter[antigravity]</code> &mdash; Google Antigravity</li>
+  <li><code>pip install aurarouter[cloud]</code> &mdash; All first-party cloud providers</li>
 </ul>
 
-<p>External packages register themselves automatically via Python
-entry points.  Once installed, their models appear in the provider
-catalog.</p>
+<p>Built-in cloud providers load their vendor SDKs lazily on first use.
+Third-party external MCP packages continue to register automatically via
+Python entry points.</p>
 """,
 ))
 
@@ -391,7 +394,7 @@ section are surfaced transparently as <code>kind: model</code>
 artifacts, so existing configs continue to work without changes.</p>
 
 <h3>Automatic discovery</h3>
-<p>External provider packages (like <code>aurarouter-claude</code>)
+<p>Third-party external provider packages (e.g. <code>my-provider-pkg</code>)
 register a Python <b>entry point</b> in the
 <code>aurarouter.providers</code> group.  AuraRouter scans these
 entry points on launch and adds each provider to the catalog
@@ -647,7 +650,7 @@ install extra.</p>
 
 <h3>Provider Catalog</h3>
 <p>If external provider packages are installed (e.g.
-<code>aurarouter-claude</code>), their available models also appear
+<code>my-provider-pkg</code>), their available models also appear
 here.  Select one to add it to your configuration.</p>
 
 <h3>Services and Analyzers</h3>
@@ -789,9 +792,10 @@ HELP.register(HelpTopic(
 <p>A cloud fallback ensures complex tasks succeed even when your local
 model struggles.</p>
 
-<h3>Step 1 &mdash; Install a Provider Package</h3>
-<pre>pip install aurarouter-claude</pre>
-<p>(or <code>aurarouter-gemini</code> for Google Gemini)</p>
+<h3>Step 1 &mdash; Install the Cloud Extra</h3>
+<pre>pip install aurarouter[claude]</pre>
+<p>(or <code>aurarouter[gemini]</code>, <code>aurarouter[openai]</code>,
+<code>aurarouter[antigravity]</code>, or <code>aurarouter[cloud]</code>)</p>
 
 <h3>Step 2 &mdash; Add Your API Key</h3>
 <p>Set the environment variable for your provider:</p>
@@ -833,12 +837,15 @@ HELP.register(HelpTopic(
 <p>External providers add support for cloud APIs that are not included
 in the base AuraRouter install.</p>
 
-<h3>Step 1 &mdash; Install the Package</h3>
-<pre>pip install aurarouter-claude</pre>
-<p>Available packages:</p>
+<h3>Step 1 &mdash; Install the Extra</h3>
+<pre>pip install aurarouter[claude]</pre>
+<p>Available built-in cloud extras:</p>
 <ul>
-  <li><code>aurarouter-claude</code> &mdash; Anthropic Claude</li>
-  <li><code>aurarouter-gemini</code> &mdash; Google Gemini</li>
+  <li><code>aurarouter[claude]</code> &mdash; Anthropic Claude</li>
+  <li><code>aurarouter[gemini]</code> &mdash; Google Gemini</li>
+  <li><code>aurarouter[openai]</code> &mdash; OpenAI / Azure OpenAI</li>
+  <li><code>aurarouter[antigravity]</code> &mdash; Google Antigravity</li>
+  <li><code>aurarouter[cloud]</code> &mdash; All first-party cloud providers</li>
 </ul>
 
 <h3>Step 2 &mdash; Verify Discovery</h3>
