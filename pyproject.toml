@@ -26,12 +26,26 @@ dependencies = [
 gui = ["PySide6>=6.6"]
 local = ["llama-cpp-python>=0.3.0", "huggingface-hub>=0.20.0"]
 auragrid = ["auragrid>=4.0.0"]
+claude = ["anthropic>=0.40"]
+gemini = ["google-genai>=1.0"]
+openai = ["openai>=1.60"]
+antigravity = ["google-antigravity>=0.1.20"]
+cloud = [
+    "anthropic>=0.40",
+    "google-genai>=1.0",
+    "openai>=1.60",
+    "google-antigravity>=0.1.20",
+]
 dev = ["pytest>=8.0.0", "pytest-mock", "pytest-cov", "ruff", "pytest-asyncio", "respx"]
 all = [
     "PySide6>=6.6",
     "llama-cpp-python>=0.3.0",
     "huggingface-hub>=0.20.0",
     "auragrid>=4.0.0",
+    "anthropic>=0.40",
+    "google-genai>=1.0",
+    "openai>=1.60",
+    "google-antigravity>=0.1.20",
     "pytest>=8.0.0",
     "pytest-mock",
     "pytest-cov",

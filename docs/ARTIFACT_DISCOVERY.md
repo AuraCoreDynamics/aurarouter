@@ -20,7 +20,7 @@ Python packages can automatically register their capabilities by defining a `[pr
 
 ```toml
 [project.entry-points."aurarouter.catalog.artifacts"]
-gemini-2_5-pro = "aurarouter_gemini.metadata:get_catalog_artifact"
+my-custom-model = "my_provider_pkg.metadata:get_catalog_artifact"
 cuda-backend = "aurarouter_cuda13.metadata:get_catalog_artifact"
 gdpr-auditor = "aurarouter_sovereignty.plugins:get_gdpr_auditor_artifact"
 ```

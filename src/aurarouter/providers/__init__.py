@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 from aurarouter.providers.base import BaseProvider
+from aurarouter.providers.cloud_base import CloudProviderBase
+from aurarouter.providers.claude import ClaudeProvider
+from aurarouter.providers.gemini import GeminiProvider
+from aurarouter.providers.openai import OpenAIProvider
+from aurarouter.providers.antigravity import AntigravityProvider
 from aurarouter.providers.ollama import OllamaProvider
 from aurarouter.providers.llamacpp import LlamaCppProvider
 from aurarouter.providers.llamacpp_server import LlamaCppServerProvider
@@ -16,7 +21,28 @@ PROVIDER_REGISTRY: dict[str, type[BaseProvider]] = {
     "openapi": OpenAPIProvider,
     "mcp": McpProvider,
     "onnx": ONNXProvider,
+    "claude": ClaudeProvider,
+    "gemini": GeminiProvider,
+    "openai": OpenAIProvider,
+    "antigravity": AntigravityProvider,
 }
+
+__all__ = [
+    "BaseProvider",
+    "CloudProviderBase",
+    "ClaudeProvider",
+    "GeminiProvider",
+    "OpenAIProvider",
+    "AntigravityProvider",
+    "OllamaProvider",
+    "LlamaCppProvider",
+    "LlamaCppServerProvider",
+    "OpenAPIProvider",
+    "McpProvider",
+    "ONNXProvider",
+    "PROVIDER_REGISTRY",
+    "get_provider",
+]
 
 
 def get_provider(name: str, model_config: dict) -> BaseProvider:

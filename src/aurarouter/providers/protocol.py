@@ -90,7 +90,7 @@ class ProviderMetadata:
         version: Semantic version of the provider package.
         description: One-line description of what the provider offers.
         command: Command-line tokens to launch the provider MCP server
-                 (e.g. ``["python", "-m", "aurarouter_gemini.server"]``).
+                 (e.g. ``["python", "-m", "my_provider_pkg.server"]``).
         requires_config: Config keys the provider expects (e.g. ``["api_key"]``).
         homepage: URL to provider documentation or repository.
     """

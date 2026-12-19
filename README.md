@@ -189,29 +189,30 @@ AuraRouter 0.5.1 separates providers into **built-in** (bundled) and **external*
 
 All built-in providers implement `ProviderProtocol` and are auto-discovered by the provider catalog.
 
-### External MCP Provider Packages
+### Built-in Cloud Providers (Optional Extras)
 
-Cloud providers are distributed as separate installable MCP server packages, discovered automatically through the `aurarouter.providers` entry-point group:
+First-party cloud providers are built directly into AuraRouter as native in-process `BaseProvider` subclasses with lazy SDK imports. Install only the vendor SDKs you need:
 
-| Package | Provider | Models | Install |
-|---------|----------|--------|---------|
-| **aurarouter-antigravity** | Google Antigravity | Gemini 3.8 Flash, 3.1 Pro, 3.5 Flash | `pip install aurarouter-antigravity` |
-| **aurarouter-claude** | Anthropic Claude | Opus 4, Sonnet 4, Haiku 4.5 | `pip install aurarouter-claude` |
-| **aurarouter-gemini** | Google Gemini | 2.5 Pro, 2.5 Flash, 2.0 Flash | `pip install aurarouter-gemini` |
-| **aurarouter-openai** | OpenAI / Azure OpenAI | GPT-4o, o1, o3, GPT-4o-mini | `pip install aurarouter-openai` |
+| Extra | Provider Type | Models | Install |
+|-------|---------------|--------|---------|
+| **antigravity** | `antigravity` | Gemini 3.8 Flash, 3.1 Pro, 3.5 Flash | `pip install aurarouter[antigravity]` |
+| **claude** | `claude` | Opus 4, Sonnet 4, Haiku 4.5 | `pip install aurarouter[claude]` |
+| **gemini** | `gemini` | 2.5 Pro, 2.5 Flash, 2.0 Flash | `pip install aurarouter[gemini]` |
+| **openai** | `openai` | GPT-4o, GPT-4.1, GPT-5, o1/o3/o4-mini | `pip install aurarouter[openai]` |
+| **cloud** | all above | All first-party cloud providers | `pip install aurarouter[cloud]` |
 
 ```bash
-# Install provider packages
-pip install aurarouter-antigravity
-pip install aurarouter-claude
-pip install aurarouter-gemini
-pip install aurarouter-openai
+# Install individual cloud provider SDKs
+pip install aurarouter[antigravity]
+pip install aurarouter[claude]
+pip install aurarouter[gemini]
+pip install aurarouter[openai]
 
-# Verify discovery
-python -c "from importlib.metadata import entry_points; print([ep.name for ep in entry_points(group='aurarouter.providers')])"
+# Or install all first-party cloud provider SDKs at once
+pip install aurarouter[cloud]
 ```
 
-External providers are connected via `MCPProvider`, which wraps any MCP-compatible server as a standard AuraRouter provider. The `openapi` built-in provider can also serve as a fallback for any endpoint implementing the OpenAI chat completions API.
+Third-party external providers can still be connected via `McpProvider`, which wraps any MCP-compatible server as a standard AuraRouter provider. The `openapi` built-in provider can also serve as a fallback for any endpoint implementing the OpenAI chat completions API.
 
 ### Provider Template
 

@@ -5,10 +5,10 @@ Ollama's OpenAI-compatible endpoint, and any server implementing
 the ``/v1/chat/completions`` endpoint.
 
 For OpenAI Cloud (GPT-4o, GPT-4.1, GPT-5, o1/o3/o4-mini, `/v1/responses`,
-and Azure OpenAI), prefer the dedicated ``aurarouter-openai`` MCP provider
-package.  If an ``openapi`` config points at a known cloud host without an
-explicit ``hosting_tier``, AuraRouter automatically classifies it as
-``cloud`` for sovereignty, privacy, and budget enforcement.
+and Azure OpenAI), prefer the built-in ``openai`` provider
+(``pip install aurarouter[openai]``).  If an ``openapi`` config points at a
+known cloud host without an explicit ``hosting_tier``, AuraRouter automatically
+classifies it as ``cloud`` for sovereignty, privacy, and budget enforcement.
 
 Config::
 
