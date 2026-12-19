@@ -1568,7 +1568,23 @@ def main() -> None:
 
     # ---- GUI subcommand ----
     if args.command == "gui":
-        from aurarouter.gui.app import _create_context, launch_gui
+        from aurarouter.gui_backend import resolve_gui_backend
+
+        resolve_gui_backend()
+        try:
+            from aurarouter.gui.app import HAS_GUI, _create_context, launch_gui
+        except ImportError as exc:
+            raise ImportError(
+                'GUI dependencies not installed. Install with: pip install "aurarouter[gui]" '
+                '(or upcoming "aurarouter[gui-webview]").'
+            ) from exc
+
+        if not HAS_GUI:
+            print(
+                'GUI dependencies not installed. Install with: pip install "aurarouter[gui]" '
+                '(or upcoming "aurarouter[gui-webview]").'
+            )
+            raise SystemExit(1)
 
         environment = getattr(args, "environment", None)
         context = _create_context(

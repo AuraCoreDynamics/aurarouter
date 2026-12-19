@@ -119,8 +119,14 @@ def launch_gui(context: EnvironmentContext, config_path: str | None = None) -> N
 
 def main() -> None:
     """Standalone entry-point (aurarouter-gui script)."""
+    from aurarouter.gui_backend import resolve_gui_backend
+
+    resolve_gui_backend()
     if not HAS_GUI:
-        print("GUI dependencies not installed. Install with: pip install aurarouter[gui]")
+        print(
+            'GUI dependencies not installed. Install with: pip install "aurarouter[gui]" '
+            '(or upcoming "aurarouter[gui-webview]").'
+        )
         sys.exit(1)
 
     import argparse
