@@ -1097,6 +1097,53 @@ def _cmd_doctor(args: argparse.Namespace) -> None:
             print("\nNo configuration warnings found.")
 
 
+def _cmd_recommend(args: argparse.Namespace) -> None:
+    """Emit hardware- and availability-aware model recommendations."""
+    from aurarouter.config import ConfigLoader
+    from aurarouter.recommender import recommend_models
+
+    config = None
+    try:
+        config = ConfigLoader(config_path=getattr(args, "config", None))
+    except FileNotFoundError:
+        config = None
+    except Exception as exc:
+        logger.debug("recommend: unable to load config: %s", exc)
+
+    result = recommend_models(
+        roles=args.role or None,
+        quant=args.quant,
+        context_headroom=args.context_headroom,
+        allow_online_metadata=bool(args.online),
+        config=config,
+    )
+
+    if getattr(args, "json", False):
+        _print_json(result)
+        return
+
+    if getattr(args, "emit_config", False):
+        import yaml
+
+        sys.stdout.write(yaml.safe_dump(result["suggested_config"], sort_keys=False))
+        return
+
+    hw = result["hardware"]
+    print(
+        f"Hardware: {hw['gpu_name']} (gpus={hw['gpu_count']}, vram={hw['vram_mb']} MB, "
+        f"ram={hw['ram_mb']} MB, usable={result['usable_vram_gb']} GB @ {result['quant']})"
+    )
+    print(f"BenchWarmer Source: {result['benchwarmer_source']}")
+    print(f"Available Models: {len(result['available_models'])}")
+    for role, recs in result["recommendations_by_role"].items():
+        picks = ", ".join(r.get("model_id", "") for r in recs) or "none"
+        print(f"  [{role}] {picks}")
+    if result["suggested_pulls"]:
+        print("Suggested Pulls (Pareto):")
+        for pull in result["suggested_pulls"]:
+            print(f"  - {pull.get('model_id')} ({pull.get('params_b')}B)")
+
+
 # ======================================================================
 # Parser construction
 # ======================================================================
@@ -1137,7 +1184,7 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # model list
     ml = model_sub.add_parser("list", help="List configured models.")
-    ml.add_argument("--json", action="store_true", default=False)
+    ml.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     ml.add_argument("--filter", help="Filter models by ID or provider substring.")
 
     # model add
@@ -1158,7 +1205,7 @@ def _build_parser() -> argparse.ArgumentParser:
     ma.add_argument("--model-path", help="Local GGUF/ONNX model file or directory path.")
     ma.add_argument("--mmproj-path", help="Multimodal projector GGUF path (llamacpp/llamacpp-server).")
     ma.add_argument("--task", help="ONNX task type (e.g. vision_classification, multimodal).")
-    ma.add_argument("--json", action="store_true", default=False)
+    ma.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # model edit
     me = model_sub.add_parser("edit", help="Edit an existing model.")
@@ -1178,23 +1225,23 @@ def _build_parser() -> argparse.ArgumentParser:
     me.add_argument("--model-path", help="Local GGUF/ONNX model file or directory path.")
     me.add_argument("--mmproj-path", help="Multimodal projector GGUF path (llamacpp/llamacpp-server).")
     me.add_argument("--task", help="ONNX task type (e.g. vision_classification, multimodal).")
-    me.add_argument("--json", action="store_true", default=False)
+    me.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # model remove
     mr = model_sub.add_parser("remove", help="Remove a model.")
     mr.add_argument("model_id", help="Model identifier to remove.")
     mr.add_argument("--force", action="store_true", help="Skip existence check.")
-    mr.add_argument("--json", action="store_true", default=False)
+    mr.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # model test
     mt = model_sub.add_parser("test", help="Test model connectivity.")
     mt.add_argument("model_id", help="Model to test.")
-    mt.add_argument("--json", action="store_true", default=False)
+    mt.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # model auto-tune
     mat = model_sub.add_parser("auto-tune", help="Auto-tune model parameters.")
     mat.add_argument("model_id", help="Model to auto-tune.")
-    mat.add_argument("--json", action="store_true", default=False)
+    mat.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # ---- route ----
     route_parser = subparsers.add_parser("route", help="Routing role management.")
@@ -1202,31 +1249,31 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # route list
     rl = route_sub.add_parser("list", help="List all routing roles.")
-    rl.add_argument("--json", action="store_true", default=False)
+    rl.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # route set
     rs = route_sub.add_parser("set", help="Set a role's model chain.")
     rs.add_argument("role", help="Role name.")
     rs.add_argument("model_ids", nargs="+", help="Ordered model IDs.")
-    rs.add_argument("--json", action="store_true", default=False)
+    rs.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # route append
     ra = route_sub.add_parser("append", help="Append a model to a role's chain.")
     ra.add_argument("role", help="Role name.")
     ra.add_argument("model_id", help="Model ID to append.")
-    ra.add_argument("--json", action="store_true", default=False)
+    ra.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # route remove-model
     rrm = route_sub.add_parser("remove-model", help="Remove a model from a role's chain.")
     rrm.add_argument("role", help="Role name.")
     rrm.add_argument("model_id", help="Model ID to remove.")
-    rrm.add_argument("--json", action="store_true", default=False)
+    rrm.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # route delete
     rd = route_sub.add_parser("delete", help="Delete an entire role.")
     rd.add_argument("role", help="Role to delete.")
     rd.add_argument("--force", action="store_true", help="Skip existence check.")
-    rd.add_argument("--json", action="store_true", default=False)
+    rd.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # ---- run ----
     run_parser = subparsers.add_parser("run", help="Execute a task through the routing loop.")
@@ -1268,46 +1315,46 @@ def _build_parser() -> argparse.ArgumentParser:
     cmp_parser = subparsers.add_parser("compare", help="Compare output across models.")
     cmp_parser.add_argument("prompt", help="Prompt to send to each model.")
     cmp_parser.add_argument("--models", required=True, help="Comma-separated model IDs.")
-    cmp_parser.add_argument("--json", action="store_true", default=False)
+    cmp_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # ---- traffic ----
     traffic_parser = subparsers.add_parser("traffic", help="Show traffic and usage statistics.")
     traffic_parser.add_argument("--range", help="Time range (e.g. 24h, 7d, 30d).")
-    traffic_parser.add_argument("--json", action="store_true", default=False)
+    traffic_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # ---- privacy ----
     privacy_parser = subparsers.add_parser("privacy", help="Show privacy audit events.")
     privacy_parser.add_argument("--range", help="Time range (e.g. 24h, 7d).")
     privacy_parser.add_argument("--severity", choices=["low", "medium", "high"], help="Minimum severity.")
-    privacy_parser.add_argument("--json", action="store_true", default=False)
+    privacy_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # ---- health ----
     health_parser = subparsers.add_parser("health", help="Check model health.")
     health_parser.add_argument("model_id", nargs="?", default=None, help="Specific model to check.")
-    health_parser.add_argument("--json", action="store_true", default=False)
+    health_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # ---- budget ----
     budget_parser = subparsers.add_parser("budget", help="Show budget status.")
-    budget_parser.add_argument("--json", action="store_true", default=False)
+    budget_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # ---- config ----
     config_parser = subparsers.add_parser("config", help="Configuration management.")
     config_sub = config_parser.add_subparsers(dest="config_command")
 
     cs = config_sub.add_parser("show", help="Show current configuration.")
-    cs.add_argument("--json", action="store_true", default=False)
+    cs.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     cset = config_sub.add_parser("set", help="Set a configuration value.")
     cset.add_argument("key", help="Dotted config key (e.g. logging.level).")
     cset.add_argument("value", help="Value to set.")
-    cset.add_argument("--json", action="store_true", default=False)
+    cset.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     cmcp = config_sub.add_parser("mcp-tool", help="Enable or disable an MCP tool.")
     cmcp.add_argument("tool", help="Tool name.")
     cmcp_group = cmcp.add_mutually_exclusive_group(required=True)
     cmcp_group.add_argument("--enable", action="store_true", dest="enable")
     cmcp_group.add_argument("--disable", action="store_false", dest="enable")
-    cmcp.add_argument("--json", action="store_true", default=False)
+    cmcp.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     config_sub.add_parser("save", help="Save current configuration to disk.")
     config_sub.add_parser("reload", help="Reload configuration from disk.")
@@ -1317,12 +1364,12 @@ def _build_parser() -> argparse.ArgumentParser:
     catalog_sub = catalog_parser.add_subparsers(dest="catalog_command")
 
     cl = catalog_sub.add_parser("list", help="List catalog providers.")
-    cl.add_argument("--json", action="store_true", default=False)
+    cl.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     ca = catalog_sub.add_parser("add", help="Add a manual provider.")
     ca.add_argument("name", help="Provider name.")
     ca.add_argument("--endpoint", required=True, help="Endpoint URL.")
-    ca.add_argument("--json", action="store_true", default=False)
+    ca.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     cr = catalog_sub.add_parser("remove", help="Remove a provider.")
     cr.add_argument("name", help="Provider name.")
@@ -1335,23 +1382,23 @@ def _build_parser() -> argparse.ArgumentParser:
 
     ch = catalog_sub.add_parser("health", help="Check provider health.")
     ch.add_argument("name", nargs="?", default=None, help="Specific provider (or all).")
-    ch.add_argument("--json", action="store_true", default=False)
+    ch.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     cd = catalog_sub.add_parser("discover", help="Discover models from a provider.")
     cd.add_argument("name", help="Provider name.")
     cd.add_argument("--auto-register", action="store_true",
                     help="Automatically register discovered models.")
-    cd.add_argument("--json", action="store_true", default=False)
+    cd.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # catalog artifact commands (unified catalog)
     cal = catalog_sub.add_parser("artifacts", help="List unified catalog artifacts.")
     cal.add_argument("--kind", choices=["model", "service", "analyzer"],
                      default=None, help="Filter by artifact kind.")
-    cal.add_argument("--json", action="store_true", default=False)
+    cal.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     cag = catalog_sub.add_parser("get", help="Get a catalog artifact by ID.")
     cag.add_argument("artifact_id", help="Artifact identifier.")
-    cag.add_argument("--json", action="store_true", default=False)
+    cag.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     careg = catalog_sub.add_parser("register", help="Register an artifact in the unified catalog.")
     careg.add_argument("artifact_id", help="Unique artifact identifier.")
@@ -1360,40 +1407,76 @@ def _build_parser() -> argparse.ArgumentParser:
     careg.add_argument("--display-name", required=True, help="Human-readable name.")
     careg.add_argument("--description", default=None, help="Optional description.")
     careg.add_argument("--provider", default=None, help="Provider or origin identifier.")
-    careg.add_argument("--json", action="store_true", default=False)
+    careg.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     cadel = catalog_sub.add_parser("unregister", help="Remove an artifact from the unified catalog.")
     cadel.add_argument("artifact_id", help="Artifact identifier to remove.")
     cadel.add_argument("--force", action="store_true", help="Skip existence check.")
-    cadel.add_argument("--json", action="store_true", default=False)
+    cadel.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # ---- analyzer ----
     analyzer_parser = subparsers.add_parser("analyzer", help="Route analyzer management.")
     analyzer_sub = analyzer_parser.add_subparsers(dest="analyzer_command")
 
     anl = analyzer_sub.add_parser("list", help="List analyzer artifacts.")
-    anl.add_argument("--json", action="store_true", default=False)
+    anl.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     ana = analyzer_sub.add_parser("active", help="Show the active route analyzer.")
-    ana.add_argument("--json", action="store_true", default=False)
+    ana.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     ans = analyzer_sub.add_parser("set", help="Set the active route analyzer.")
     ans.add_argument("analyzer_id", help="Analyzer artifact ID to activate.")
-    ans.add_argument("--json", action="store_true", default=False)
+    ans.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     anc = analyzer_sub.add_parser("clear", help="Clear the active analyzer (use built-in).")
-    anc.add_argument("--json", action="store_true", default=False)
+    anc.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # ---- intent ----
     intent_parser = subparsers.add_parser("intent", help="Intent discovery and inspection.")
     intent_sub = intent_parser.add_subparsers(dest="intent_command")
 
     inl = intent_sub.add_parser("list", help="List all available intents.")
-    inl.add_argument("--json", action="store_true", default=False)
+    inl.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     ind = intent_sub.add_parser("describe", help="Show details for a specific intent.")
     ind.add_argument("name", help="Intent name (e.g. SIMPLE_CODE).")
-    ind.add_argument("--json", action="store_true", default=False)
+    ind.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    # ---- recommend ----
+    rec_parser = subparsers.add_parser(
+        "recommend",
+        help="Recommend models based on local hardware, availability, and optional BenchWarmer enrichment.",
+    )
+    rec_parser.add_argument(
+        "--role",
+        action="append",
+        default=[],
+        help="Target routing role (repeatable; defaults to router, coding, reasoning, reviewer).",
+    )
+    rec_parser.add_argument(
+        "--quant",
+        default="q4_k_m",
+        help="Target quantization format (default: q4_k_m).",
+    )
+    rec_parser.add_argument(
+        "--context-headroom",
+        type=float,
+        default=0.85,
+        help="Fraction of total VRAM reserved for model weights vs KV cache/overhead (default: 0.85).",
+    )
+    rec_parser.add_argument(
+        "--online",
+        action="store_true",
+        default=False,
+        help="Allow BenchWarmer online metadata proxy lookup when available.",
+    )
+    rec_parser.add_argument(
+        "--emit-config",
+        action="store_true",
+        default=False,
+        help="Print a ready-to-use secret-free auraconfig.yaml snippet.",
+    )
+    rec_parser.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     # ---- migrate-config ----
     mig_parser = subparsers.add_parser(
@@ -1519,6 +1602,7 @@ def main() -> None:
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+        stream=sys.stderr,
     )
     parser = _build_parser()
     args = parser.parse_args()
@@ -1621,6 +1705,11 @@ def main() -> None:
     # ---- run ----
     if args.command == "run":
         _cmd_run(args)
+        return
+
+    # ---- recommend ----
+    if args.command == "recommend":
+        _cmd_recommend(args)
         return
 
     # ---- doctor ----

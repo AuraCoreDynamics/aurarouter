@@ -78,6 +78,11 @@ class AuctionListener:
         self._circuit_breaker_registry = circuit_breaker_registry
         self._node_id = node_id
         self._vram_pressure_threshold = vram_pressure_threshold
+        if total_vram_mb is None:
+            from aurarouter.gpu import probe_gpu_vram_mb
+
+            _, probed_total_mb = probe_gpu_vram_mb()
+            total_vram_mb = probed_total_mb
         self._total_vram_mb = total_vram_mb
         self._capacity_advisor = capacity_advisor
         # Dedup ring — mirrors EventBridge.processed_events pattern

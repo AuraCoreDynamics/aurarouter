@@ -11,21 +11,427 @@ Provides:
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import threading
+import urllib.error
+import urllib.request
 from typing import Any
 
 logger = logging.getLogger("AuraRouter.Benchmarks")
 
 _ORACLE_LOCK = threading.Lock()
 _ORACLE_INSTANCE: Any = None
+_CLIENT_INSTANCE: "BenchWarmerClient | None" = None
 _BENCHWARMER_AVAILABLE: bool | None = None
+_HOST_BENCHWARMER_PROXY: Any = None
+
+
+def set_host_benchwarmer_proxy(proxy: Any) -> None:
+    """Register (or clear) a host-injected BenchWarmerService proxy."""
+    global _HOST_BENCHWARMER_PROXY, _CLIENT_INSTANCE, _BENCHWARMER_AVAILABLE
+    with _ORACLE_LOCK:
+        _HOST_BENCHWARMER_PROXY = proxy
+        _CLIENT_INSTANCE = None
+        _BENCHWARMER_AVAILABLE = True if proxy is not None else None
 
 # Thread-safe in-memory resolution & prior caches to preserve <20 us hot-path
 _PRIOR_CACHE: dict[tuple[str, int, bool], tuple[float, float] | None] = {}
 _RECORD_CACHE: dict[str, Any] = {}
 _AUDIT_CACHE: dict[str, tuple[bool, float, list[str]]] = {}
 _HARDWARE_FIT_CACHE: dict[tuple[str, float, str], tuple[bool, float | None]] = {}
+
+
+class BenchWarmerClient:
+    """Decoupled client resolving BenchWarmer via AuraGrid/AuraSprout or same-mvenv fallback.
+
+    Resolution order:
+      1. ``grid_service``: when ``AURAGRID_IPC_PORT`` is set and ``auragrid`` is importable,
+         discovers ``BenchWarmerService`` via ``GridContext().registry.discover(...)`` and
+         invokes methods over HTTP ``POST <endpoint_url>/<method_name>`` with
+         ``X-AuraGrid-IPC-Token``.
+      2. ``local_mvenv``: lazy ``import benchwarmer`` in the active Python environment.
+      3. ``none``: gracefully unavailable so AuraRouter runs in standalone mode.
+    """
+
+    def __init__(
+        self,
+        *,
+        db_path: str | None = None,
+        timeout: float = 5.0,
+        endpoint_url: str | None = None,
+        ipc_token: str | None = None,
+        host_proxy: Any = None,
+    ) -> None:
+        self._db_path = db_path
+        self._timeout = timeout
+        self._endpoint_url: str | None = endpoint_url.rstrip("/") if endpoint_url else None
+        self._ipc_token: str = ipc_token if ipc_token is not None else os.environ.get("AURAGRID_IPC_TOKEN", "")
+        self._host_proxy: Any = host_proxy
+        self._local_oracle: Any = None
+        self._source: str = "none"
+        self._resolve()
+
+    def _resolve(self) -> None:
+        # 1. Host-injected proxy (zero IPC/HTTP code in AuraRouter)
+        proxy = self._host_proxy if self._host_proxy is not None else _HOST_BENCHWARMER_PROXY
+        if proxy is not None:
+            self._host_proxy = proxy
+            self._source = "host_proxy"
+            return
+
+        # Explicit endpoint override (primarily for tests)
+        if self._endpoint_url:
+            self._source = "grid_service"
+            return
+
+        # 2. AuraGrid / AuraSprout Service Discovery (legacy fallback)
+        if os.environ.get("AURAGRID_IPC_PORT", "").strip():
+            try:
+                from auragrid import GridContext
+
+                with GridContext() as ctx:
+                    endpoints = ctx.registry.discover("BenchWarmerService")
+                if endpoints:
+                    ep_url = getattr(endpoints[0], "endpoint_url", "") or ""
+                    if ep_url:
+                        self._endpoint_url = ep_url.rstrip("/")
+                        self._source = "grid_service"
+                        return
+            except Exception as exc:
+                logger.debug("BenchWarmerService grid discovery unavailable: %s", exc)
+
+        # 3. Same-MVenv direct Python fallback
+        try:
+            from benchwarmer import BenchWarmer
+
+            self._local_oracle = BenchWarmer(db_path=self._db_path)
+            self._source = "local_mvenv"
+            return
+        except Exception as exc:
+            logger.debug("Local benchwarmer module unavailable: %s", exc)
+
+        # 4. Standalone mode (no errors/warnings)
+        self._source = "none"
+
+    @property
+    def source(self) -> str:
+        return self._source
+
+    @property
+    def available(self) -> bool:
+        return self._source != "none"
+
+    def _invoke_grid(self, method_name: str, payload: dict[str, Any] | None = None) -> Any:
+        if not self._endpoint_url:
+            return None
+        url = f"{self._endpoint_url}/{method_name}"
+        body = json.dumps(payload or {}).encode("utf-8")
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        if self._ipc_token:
+            headers["X-AuraGrid-IPC-Token"] = self._ipc_token
+        req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+                raw = resp.read()
+            text = raw.decode("utf-8", errors="replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+            return json.loads(text) if text else None
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
+            logger.debug("Grid BenchWarmerService.%s failed: %s", method_name, exc)
+            return None
+
+    def health(self) -> dict[str, Any] | None:
+        if self._source == "host_proxy" and self._host_proxy is not None:
+            try:
+                res = self._host_proxy.health()
+                return res if isinstance(res, dict) else None
+            except Exception as exc:
+                logger.debug("Host proxy BenchWarmerService.health failed: %s", exc)
+                return None
+        if self._source == "grid_service":
+            res = self._invoke_grid("health")
+            return res if isinstance(res, dict) else None
+        if self._source == "local_mvenv" and self._local_oracle is not None:
+            try:
+                meta = self._local_oracle.get_metadata()
+                return {
+                    "status": "ok",
+                    "db_version": meta.get("version", ""),
+                    "db_checksum": meta.get("canonical_sha256", ""),
+                    "model_count": int(meta.get("model_count", 0)),
+                }
+            except Exception:
+                return None
+        return None
+
+    def get_model(self, model_id: str) -> dict[str, Any] | None:
+        if self._source == "host_proxy" and self._host_proxy is not None:
+            try:
+                res = self._host_proxy.get_model(model_id=model_id)
+                return res if isinstance(res, dict) else None
+            except Exception as exc:
+                logger.debug("Host proxy BenchWarmerService.get_model failed: %s", exc)
+                return None
+        if self._source == "grid_service":
+            res = self._invoke_grid("get_model", {"model_id": model_id})
+            return res if isinstance(res, dict) else None
+        if self._source == "local_mvenv" and self._local_oracle is not None:
+            try:
+                rec = self._local_oracle.get_model(model_id)
+                return rec.to_dict() if rec is not None else None
+            except Exception:
+                return None
+        return None
+
+    def resolve_model_metadata(
+        self,
+        model_id: str,
+        *,
+        allow_online: bool = False,
+    ) -> dict[str, Any] | None:
+        if self._source == "host_proxy" and self._host_proxy is not None:
+            try:
+                res = self._host_proxy.resolve_metadata(
+                    model_id=model_id,
+                    allow_online=bool(allow_online),
+                )
+                return res if isinstance(res, dict) else None
+            except Exception as exc:
+                logger.debug("Host proxy BenchWarmerService.resolve_metadata failed: %s", exc)
+                return None
+        if self._source == "grid_service":
+            res = self._invoke_grid(
+                "resolve_metadata",
+                {"model_id": model_id, "allow_online": bool(allow_online)},
+            )
+            return res if isinstance(res, dict) else None
+        if self._source == "local_mvenv" and self._local_oracle is not None:
+            try:
+                if hasattr(self._local_oracle, "resolve_metadata"):
+                    return self._local_oracle.resolve_metadata(model_id, allow_online=allow_online)
+                rec = self._local_oracle.get_model(model_id)
+                if rec is None:
+                    return None
+                return {
+                    "model_id": rec.model_id,
+                    "params_b": rec.params_b,
+                    "active_params_b": rec.active_params_b,
+                    "context_length": rec.context_length,
+                    "architecture": rec.architecture,
+                    "estimated_vram_gb": dict(rec.estimated_vram_gb),
+                    "domain_scores": dict(rec.domain_scores),
+                    "primary_domain_key": rec.primary_domain_key,
+                    "source": "benchmarks_db",
+                }
+            except Exception:
+                return None
+        return None
+
+    def rank_for_hardware(
+        self,
+        max_vram_gb: float,
+        *,
+        domain: str | None = None,
+        quant: str = "q4_k_m",
+        limit: int = 5,
+        exclude_contaminated: bool = True,
+    ) -> list[dict[str, Any]]:
+        if self._source == "host_proxy" and self._host_proxy is not None:
+            try:
+                res = self._host_proxy.rank(
+                    benchmark="hf_v2_avg",
+                    limit=int(limit),
+                    max_vram_gb=float(max_vram_gb),
+                    quant=quant,
+                    domain=domain,
+                    exclude_contaminated=bool(exclude_contaminated),
+                )
+                return res if isinstance(res, list) else []
+            except Exception as exc:
+                logger.debug("Host proxy BenchWarmerService.rank failed: %s", exc)
+                return []
+        if self._source == "grid_service":
+            res = self._invoke_grid(
+                "rank",
+                {
+                    "benchmark": "hf_v2_avg",
+                    "limit": int(limit),
+                    "max_vram_gb": float(max_vram_gb),
+                    "quant": quant,
+                    "domain": domain,
+                    "exclude_contaminated": bool(exclude_contaminated),
+                },
+            )
+            return res if isinstance(res, list) else []
+        if self._source == "local_mvenv" and self._local_oracle is not None:
+            try:
+                rows = self._local_oracle.rank(
+                    benchmark="hf_v2_avg",
+                    limit=limit,
+                    max_vram_gb=max_vram_gb,
+                    quant=quant,
+                    domain=domain,
+                    exclude_contaminated=exclude_contaminated,
+                )
+                return [r.to_dict() if hasattr(r, "to_dict") else dict(r) for r in rows]
+            except TypeError:
+                # Backward compat for older benchwarmer lacking domain/exclude_contaminated
+                rows = self._local_oracle.rank(
+                    benchmark="hf_v2_avg",
+                    limit=limit,
+                    max_vram_gb=max_vram_gb,
+                    quant=quant,
+                )
+                return [r.to_dict() if hasattr(r, "to_dict") else dict(r) for r in rows]
+            except Exception:
+                return []
+        return []
+
+    def detect_anomalies(self, model_id: str) -> dict[str, Any] | None:
+        if self._source == "host_proxy" and self._host_proxy is not None:
+            try:
+                res = self._host_proxy.detect_anomalies(model_id=model_id)
+                return res if isinstance(res, dict) else None
+            except Exception as exc:
+                logger.debug("Host proxy BenchWarmerService.detect_anomalies failed: %s", exc)
+                return None
+        if self._source == "grid_service":
+            res = self._invoke_grid("detect_anomalies", {"model_id": model_id})
+            return res if isinstance(res, dict) else None
+        if self._source == "local_mvenv" and self._local_oracle is not None:
+            try:
+                rep = self._local_oracle.detect_anomalies(model_id)
+                return rep.to_dict() if rep is not None else None
+            except Exception:
+                return None
+        return None
+
+    def pareto_frontier(
+        self,
+        metric: str = "hf_v2_avg",
+        max_vram_gb: float | None = None,
+        quant: str = "q4_k_m",
+        domain: str | None = None,
+        exclude_contaminated: bool = True,
+    ) -> list[dict[str, Any]]:
+        if self._source == "host_proxy" and self._host_proxy is not None:
+            try:
+                res = self._host_proxy.pareto_frontier(
+                    metric=metric,
+                    max_vram_gb=max_vram_gb,
+                    quant=quant,
+                    domain=domain,
+                    exclude_contaminated=bool(exclude_contaminated),
+                )
+                return res if isinstance(res, list) else []
+            except Exception as exc:
+                logger.debug("Host proxy BenchWarmerService.pareto_frontier failed: %s", exc)
+                return []
+        if self._source == "grid_service":
+            res = self._invoke_grid(
+                "pareto_frontier",
+                {
+                    "metric": metric,
+                    "max_vram_gb": max_vram_gb,
+                    "quant": quant,
+                    "domain": domain,
+                    "exclude_contaminated": bool(exclude_contaminated),
+                },
+            )
+            return res if isinstance(res, list) else []
+        if self._source == "local_mvenv" and self._local_oracle is not None:
+            try:
+                pts = self._local_oracle.pareto_frontier(
+                    metric=metric,
+                    max_vram_gb=max_vram_gb,
+                    quant=quant,
+                    domain=domain,
+                    exclude_contaminated=exclude_contaminated,
+                )
+                return [pt.to_dict() for pt in pts]
+            except TypeError:
+                pts = self._local_oracle.pareto_frontier(
+                    metric=metric,
+                    max_vram_gb=max_vram_gb,
+                    quant=quant,
+                )
+                return [pt.to_dict() for pt in pts]
+            except Exception:
+                return []
+        return []
+
+    def score_candidates(
+        self,
+        candidates: list[str],
+        weights: dict[str, float],
+        strict: bool = False,
+    ) -> list[dict[str, Any]]:
+        if self._source == "host_proxy" and self._host_proxy is not None:
+            try:
+                res = self._host_proxy.score_candidates(
+                    candidates=candidates,
+                    weights=weights,
+                    strict_benchmarks=bool(strict),
+                )
+                return res if isinstance(res, list) else []
+            except Exception as exc:
+                logger.debug("Host proxy BenchWarmerService.score_candidates failed: %s", exc)
+                return []
+        if self._source == "grid_service":
+            res = self._invoke_grid(
+                "score_candidates",
+                {
+                    "candidates": candidates,
+                    "weights": weights,
+                    "strict_benchmarks": bool(strict),
+                },
+            )
+            return res if isinstance(res, list) else []
+        if self._source == "local_mvenv" and self._local_oracle is not None:
+            try:
+                scored = self._local_oracle.score_candidates(
+                    candidates=candidates,
+                    weights=weights,
+                    strict_benchmarks=strict,
+                )
+                return [r.to_dict() for r in scored]
+            except Exception:
+                return []
+        return []
+
+    def reload(self) -> None:
+        if self._local_oracle is not None:
+            try:
+                self._local_oracle.reload()
+            except Exception:
+                pass
+        else:
+            self._resolve()
+
+
+def get_benchwarmer_client(db_path: str | None = None) -> BenchWarmerClient:
+    """Return singleton BenchWarmerClient (resolves grid_service -> local_mvenv -> none)."""
+    global _CLIENT_INSTANCE, _ORACLE_INSTANCE, _BENCHWARMER_AVAILABLE
+    if _CLIENT_INSTANCE is not None:
+        return _CLIENT_INSTANCE
+
+    with _ORACLE_LOCK:
+        if _CLIENT_INSTANCE is None:
+            client = BenchWarmerClient(db_path=db_path)
+            _CLIENT_INSTANCE = client
+            if client._local_oracle is not None:
+                _ORACLE_INSTANCE = client._local_oracle
+            _BENCHWARMER_AVAILABLE = client.available
+        return _CLIENT_INSTANCE
+
+
+def get_benchwarmer_source() -> str:
+    """Return active BenchWarmer resolution source: 'grid_service', 'local_mvenv', or 'none'."""
+    return get_benchwarmer_client().source
 
 
 def is_benchwarmer_available() -> bool:
@@ -68,7 +474,7 @@ def get_benchwarmer(db_path: str | None = None) -> Any:
 
 def reset_benchwarmer_cache() -> None:
     """Flush in-memory oracle caches (for tests or DB reload)."""
-    global _ORACLE_INSTANCE, _BENCHWARMER_AVAILABLE
+    global _ORACLE_INSTANCE, _CLIENT_INSTANCE, _BENCHWARMER_AVAILABLE
     with _ORACLE_LOCK:
         _PRIOR_CACHE.clear()
         _RECORD_CACHE.clear()
@@ -79,6 +485,8 @@ def reset_benchwarmer_cache() -> None:
                 _ORACLE_INSTANCE.reload()
             except Exception:
                 pass
+        _CLIENT_INSTANCE = None
+        _BENCHWARMER_AVAILABLE = None
 
 
 def resolve_model_record(model_id: str, model_name: str | None = None) -> Any:
@@ -348,14 +756,36 @@ def score_candidates_weighted(
     strict: bool = False,
 ) -> list[dict[str, Any]]:
     """Score candidate models against task-specific benchmark weightings."""
-    oracle = get_benchwarmer()
-    if oracle is None:
+    client = get_benchwarmer_client()
+    if not client.available:
         return []
     w = weights or {"ifeval": 0.4, "math_hard": 0.4, "mmlu_pro": 0.2}
-    try:
-        results = oracle.score_candidates(candidates=candidates, weights=w, strict_benchmarks=strict)
-        return [r.to_dict() for r in results]
-    except Exception as exc:
-        logger.warning("BenchWarmer score_candidates failed: %s", exc)
-        return []
+    return client.score_candidates(candidates=candidates, weights=w, strict=strict)
+
+
+def resolve_model_metadata(
+    model_id: str,
+    *,
+    allow_online: bool = False,
+) -> dict[str, Any] | None:
+    """Resolve model metadata via BenchWarmerClient (grid_service -> local_mvenv -> none)."""
+    return get_benchwarmer_client().resolve_model_metadata(model_id, allow_online=allow_online)
+
+
+def rank_for_hardware(
+    max_vram_gb: float,
+    *,
+    domain: str | None = None,
+    quant: str = "q4_k_m",
+    limit: int = 5,
+    exclude_contaminated: bool = True,
+) -> list[dict[str, Any]]:
+    """Rank clean benchmarked models that fit within ``max_vram_gb``."""
+    return get_benchwarmer_client().rank_for_hardware(
+        max_vram_gb=max_vram_gb,
+        domain=domain,
+        quant=quant,
+        limit=limit,
+        exclude_contaminated=exclude_contaminated,
+    )
 

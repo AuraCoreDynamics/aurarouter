@@ -1,21 +1,59 @@
 """
 Configuration loader for AuraRouter on AuraGrid.
 
-Merges configuration from multiple sources:
-1. Environment variables (highest priority)
-2. Manifest metadata (from AuraGrid)
-3. Local auraconfig.yaml file (lowest priority)
+Merges configuration from multiple sources (lowest to highest precedence):
+1. Base local auraconfig.yaml file
+2. Shared AuraGrid cell config (ICellConfiguration["aurarouter"]) / manifest_metadata
+3. Node-local overlay file (auraconfig.local.yaml or AURACORE_ROUTER_LOCAL_CONFIG)
+   and per-node cell key (ICellConfiguration["aurarouter/nodes/<node_id>"])
+4. Environment variables (AURAROUTER_*, highest priority)
 """
 
 import asyncio
+import copy
 import os
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
+
+import yaml
 
 from aurarouter._logging import get_logger
 from aurarouter.config import ConfigLoader as AuraRouterConfigLoader
 
 logger = get_logger("AuraRouter.ConfigLoader")
+
+
+def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
+    """Recursively merge *override* into a copy of *base* without mutating inputs."""
+    merged = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = _deep_merge(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def _strip_overlay_keys(
+    shared_value: Any,
+    overlay_value: Any,
+    existing_shared: Any = None,
+) -> Any:
+    """Remove keys that exist only in *overlay_value* from *shared_value*."""
+    if not isinstance(shared_value, dict) or not isinstance(overlay_value, dict):
+        return shared_value
+    existing_dict = existing_shared if isinstance(existing_shared, dict) else {}
+    cleaned: Dict[str, Any] = {}
+    for key, val in shared_value.items():
+        if key in overlay_value and key not in existing_dict:
+            continue
+        if isinstance(val, dict) and isinstance(overlay_value.get(key), dict):
+            cleaned[key] = _strip_overlay_keys(
+                val, overlay_value[key], existing_dict.get(key)
+            )
+        else:
+            cleaned[key] = val
+    return cleaned
 
 
 class ConfigLoader:
@@ -27,23 +65,80 @@ class ConfigLoader:
         config_file_path: Optional[Path] = None,
         allow_missing: bool = False,
         cell_config: Optional[Any] = None,
+        local_config_path: Optional[Path] = None,
+        node_id: Optional[str] = None,
     ):
         """
         Initialize config loader.
 
         Args:
-            manifest_metadata: Configuration from AuraGrid manifest
-            config_file_path: Path to auraconfig.yaml file
+            manifest_metadata: Shared configuration from AuraGrid / cell config
+            config_file_path: Path to base auraconfig.yaml file
             allow_missing: If True, don't fail if config not found
             cell_config: Optional injected auragrid.AsyncCellConfiguration instance
+            local_config_path: Optional path to node-local overlay YAML file
+            node_id: Optional AuraGrid node ID (defaults to AURAGRID_NODE_ID env var)
         """
         self.manifest_metadata = manifest_metadata or {}
         self.config_file_path = config_file_path
+        self.local_config_path = local_config_path
         self.allow_missing = allow_missing
+        self._node_id: Optional[str] = node_id if node_id is not None else os.environ.get("AURAGRID_NODE_ID")
         self._cell_config: Optional[Any] = cell_config
+        self._node_overlay_metadata: Dict[str, Any] = {}
         self._watch_task: Optional[asyncio.Task] = None
         self._current_loader: Optional[AuraRouterConfigLoader] = None
         self._grid_config_available: bool = False
+
+    def _node_cell_key(self) -> Optional[str]:
+        if self._node_id and self._node_id != "unknown":
+            return f"aurarouter/nodes/{self._node_id}"
+        return None
+
+    def _resolve_local_overlay_path(
+        self, base_config_path: Optional[Path] = None
+    ) -> Optional[Path]:
+        """Resolve the node-local overlay YAML path if configured or present."""
+        if self.local_config_path is not None:
+            p = Path(self.local_config_path)
+            return p if p.is_file() else None
+        env_local = os.environ.get("AURACORE_ROUTER_LOCAL_CONFIG")
+        if env_local:
+            p = Path(env_local)
+            return p if p.is_file() else None
+        candidate_base = base_config_path or self.config_file_path
+        if candidate_base is not None:
+            sibling = Path(candidate_base).with_name("auraconfig.local.yaml")
+            if sibling.is_file():
+                return sibling
+        return None
+
+    def _read_local_overlay_file(
+        self, base_config_path: Optional[Path] = None
+    ) -> Dict[str, Any]:
+        """Load node-local overlay YAML file if present."""
+        overlay_path = self._resolve_local_overlay_path(base_config_path)
+        if overlay_path is None:
+            return {}
+        try:
+            with open(overlay_path, "r") as f:
+                data = yaml.safe_load(f) or {}
+            if isinstance(data, dict):
+                logger.info(f"Loaded node-local overlay from: {overlay_path}")
+                return data
+            logger.warning(f"Node-local overlay at {overlay_path} is not a mapping; ignoring")
+        except Exception as exc:
+            logger.warning(f"Failed to read node-local overlay {overlay_path}: {exc}")
+        return {}
+
+    def _get_effective_node_overlay(
+        self, base_config_path: Optional[Path] = None
+    ) -> Dict[str, Any]:
+        """Combine node-local overlay file and per-node cell config overlay."""
+        file_overlay = self._read_local_overlay_file(base_config_path)
+        if self._node_overlay_metadata:
+            return _deep_merge(file_overlay, self._node_overlay_metadata)
+        return file_overlay
 
     def load(self) -> AuraRouterConfigLoader:
         """
@@ -51,56 +146,54 @@ class ConfigLoader:
 
         Precedence (highest to lowest):
         1. Environment variables (AURAROUTER_*)
-        2. Manifest metadata from AuraGrid
-        3. Local auraconfig.yaml file
-        4. Built-in defaults
+        2. Node-local overlay (aurarouter/nodes/<node_id> cell key, then
+           auraconfig.local.yaml / AURACORE_ROUTER_LOCAL_CONFIG)
+        3. Shared cell config / manifest metadata from AuraGrid
+        4. Base local auraconfig.yaml file
+        5. Built-in defaults
 
         Returns:
             AuraRouterConfigLoader instance ready for ComputeFabric initialization
-
-        Raises:
-            ValueError: If required configuration is missing
-            FileNotFoundError: If config file specified but not found
         """
-        # First, try to load the aurarouter ConfigLoader normally
-        # This respects its default search paths
         try:
             loader = AuraRouterConfigLoader(
                 config_path=str(self.config_file_path) if self.config_file_path else None,
-                allow_missing=self.allow_missing,
+                allow_missing=False,
             )
-            
-            # Apply environment variable overrides
-            self._apply_env_overrides(loader)
-            
-            # Apply manifest metadata overrides
-            self._apply_manifest_overrides(loader)
-            
-            # Store current loader for runtime updates
-            self._current_loader = loader
-            return loader
-            
         except FileNotFoundError:
-            if self.allow_missing:
-                # Create an empty config loader for testing
-                loader = AuraRouterConfigLoader(allow_missing=True)
-                self._apply_env_overrides(loader)
-                self._apply_manifest_overrides(loader)
-                self._current_loader = loader
-                return loader
-            raise
+            if not self.allow_missing:
+                raise
+            loader = AuraRouterConfigLoader(allow_missing=True)
+
+        if not hasattr(loader, "config") or not isinstance(loader.config, dict):
+            loader.config = {}
+
+        # Apply shared cell / manifest metadata overrides (deep merge)
+        self._apply_manifest_overrides(loader)
+
+        # Apply node-local overlay (file + per-node cell key)
+        base_path = getattr(loader, "config_path", None) or self.config_file_path
+        node_overlay = self._get_effective_node_overlay(base_path)
+        if node_overlay:
+            loader.config = _deep_merge(loader.config, node_overlay)
+
+        # Apply environment variable overrides (highest precedence)
+        self._apply_env_overrides(loader)
+
+        self._current_loader = loader
+        return loader
 
     def _apply_env_overrides(self, loader: AuraRouterConfigLoader) -> None:
         """Apply environment variable overrides to config."""
         prefix = "AURAROUTER_"
-        
+
         if not hasattr(loader, "config"):
             loader.config = {}
 
         for key, value in os.environ.items():
             if key.startswith(prefix):
                 config_key = key[len(prefix):].lower()
-                
+
                 # Handle nested keys with __ separator
                 # e.g., AURAROUTER_MODELS__LOCAL_QWEN__ENDPOINT
                 if "__" in config_key:
@@ -109,25 +202,38 @@ class ConfigLoader:
                     loader.config[config_key] = value
 
     def _apply_manifest_overrides(self, loader: AuraRouterConfigLoader) -> None:
-        """Apply AuraGrid manifest metadata overrides."""
+        """Deep-merge AuraGrid shared cell / manifest metadata overrides."""
         if not hasattr(loader, "config"):
             loader.config = {}
-            
-        for key, value in self.manifest_metadata.items():
-            if value is not None:
-                if isinstance(value, dict) and key in loader.config:
-                    loader.config[key].update(value)
-                else:
-                    loader.config[key] = value
+
+        filtered = {k: v for k, v in self.manifest_metadata.items() if v is not None}
+        if filtered:
+            loader.config = _deep_merge(loader.config, filtered)
 
     @staticmethod
     def _set_nested_value(d: Dict[str, Any], keys: list, value: Any) -> None:
         """Set a nested value in a dictionary using a list of keys."""
         for key in keys[:-1]:
-            if key not in d:
+            if key not in d or not isinstance(d[key], dict):
                 d[key] = {}
             d = d[key]
         d[keys[-1]] = value
+
+    async def _load_node_cell_overlay(self, cell_config: Any) -> None:
+        """Refresh per-node cell overlay from ``aurarouter/nodes/<node_id>``."""
+        node_key = self._node_cell_key()
+        if not node_key:
+            return
+        get_fn = getattr(cell_config, "get", None)
+        if not callable(get_fn):
+            return
+        try:
+            data = await get_fn(node_key)
+            if isinstance(data, dict):
+                self._node_overlay_metadata = copy.deepcopy(data)
+                logger.debug("Loaded per-node cell overlay from '%s'", node_key)
+        except Exception as exc:
+            logger.debug("Unable to read per-node cell overlay '%s': %s", node_key, exc)
 
     def subscribe_to_config_changes(
         self, callback: Callable[[AuraRouterConfigLoader], None]
@@ -138,15 +244,7 @@ class ConfigLoader:
         When configuration changes are detected, the callback will be invoked
         with a newly created AuraRouterConfigLoader instance containing the
         updated configuration.
-
-        Args:
-            callback: Function to call when config changes, receives new ConfigLoader
-
-        Note:
-            Requires AuraGrid SDK to be installed. If SDK is not available,
-            subscription is silently skipped.
         """
-        # Resolve auragrid-py AsyncCellConfiguration (injected or via IPC env)
         if self._cell_config is not None:
             self._grid_config_available = True
         else:
@@ -182,12 +280,9 @@ class ConfigLoader:
         """
         Watch for configuration changes from AuraGrid cell config.
 
-        This method continuously watches for changes to the 'aurarouter'
-        configuration in the AuraGrid cell and invokes the callback whenever
-        changes are detected.
-
-        Args:
-            callback: Function to call when config changes
+        Watches the shared ``aurarouter`` key, refreshes any per-node overlay at
+        ``aurarouter/nodes/<node_id>``, deep-merges preserving node-local overrides,
+        reloads the config loader, and invokes *callback*.
         """
         try:
             cell_config = self._cell_config
@@ -196,24 +291,23 @@ class ConfigLoader:
 
                 cell_config = AsyncGridContext(IpcOptions.from_env()).cell_config
 
+            await self._load_node_cell_overlay(cell_config)
             logger.info("Watching AuraGrid cell config for 'aurarouter' changes")
 
             async for change in cell_config.watch("aurarouter"):
                 if not isinstance(change, dict):
                     continue
                 logger.debug(f"Config change detected: {list(change.keys())}")
-                
-                # Merge the change into manifest_metadata
+
+                await self._load_node_cell_overlay(cell_config)
+
+                # Deep-merge incoming shared change into manifest_metadata
+                self.manifest_metadata = _deep_merge(self.manifest_metadata, change)
+
                 for key, value in change.items():
-                    if isinstance(value, dict) and key in self.manifest_metadata:
-                        self.manifest_metadata[key].update(value)
-                    else:
-                        self.manifest_metadata[key] = value
-                    
-                    # Apply individual config changes
                     self._apply_config_change(key, value)
 
-                # Reload configuration with updated metadata
+                # Reload full precedence stack (base -> shared -> node overlay -> env)
                 new_loader = self.load()
                 callback(new_loader)
                 logger.info("Config reloaded and callback invoked")
@@ -231,20 +325,14 @@ class ConfigLoader:
 
     def _apply_config_change(self, key: str, value: Any) -> None:
         """
-        Apply individual config changes for known keys.
-
-        Args:
-            key: Configuration key that changed
-            value: New value for the key
+        Apply an individual shared config change while preserving node-local overlays.
         """
         if not self._current_loader or not hasattr(self._current_loader, "config"):
             return
 
         config = self._current_loader.config
 
-        # Handle known config keys
         if key == "endpoint":
-            # Update default endpoint for providers
             logger.info(f"Updating default endpoint to: {value}")
             if "models" in config:
                 for model_config in config.get("models", {}).values():
@@ -252,36 +340,47 @@ class ConfigLoader:
                         model_config["endpoint"] = value
 
         elif key == "enable_role" or key == "disable_role":
-            # Enable/disable specific routing roles
             role = value
             enabled = key == "enable_role"
             logger.info(f"{'Enabling' if enabled else 'Disabling'} role: {role}")
-            if "roles" in config:
-                if role in config["roles"]:
-                    config["roles"][role]["enabled"] = enabled
+            if "roles" in config and role in config["roles"] and isinstance(config["roles"][role], dict):
+                config["roles"][role]["enabled"] = enabled
 
         elif key == "fallback_chain":
-            # Update fallback chain ordering
             logger.info(f"Updating fallback chain: {value}")
             config["fallback_chain"] = value
 
-        elif key == "models":
-            # Update entire models configuration
-            logger.info("Updating models configuration")
-            config["models"] = value
+        elif isinstance(value, dict) and isinstance(config.get(key), dict):
+            # Deep-merge structured sections (models, grid, rate_limits, etc.)
+            logger.info(f"Deep-merging '{key}' configuration")
+            config[key] = _deep_merge(config[key], value)
 
         else:
-            # Generic key update
             logger.debug(f"Applying generic config change: {key}")
-            config[key] = value
+            config[key] = copy.deepcopy(value)
 
-    async def save_config_change(self, key: str, value: Any) -> None:
+        # Re-apply node-local overlay and env vars so shared updates cannot wipe node-local entries
+        base_path = getattr(self._current_loader, "config_path", None) or self.config_file_path
+        node_overlay = self._get_effective_node_overlay(base_path)
+        if node_overlay:
+            self._current_loader.config = _deep_merge(self._current_loader.config, node_overlay)
+        self._apply_env_overrides(self._current_loader)
+
+    async def save_config_change(
+        self,
+        key: str,
+        value: Any,
+        *,
+        scope: str = "shared",
+        include_node_overlay: bool = False,
+    ) -> None:
         """
         Persist a configuration change.
-        
-        If running on AuraGrid, this pushes the change to the grid's cell configuration.
-        The watch loop will subsequently detect it and apply it to this instance.
-        If running standalone, this mutates the underlying AuraRouterConfigLoader and saves it locally.
+
+        When ``scope="shared"`` (default), writes to the shared ``aurarouter`` cell
+        key and strips node-local-only overlay entries unless
+        ``include_node_overlay=True``. When ``scope="node"``, writes to
+        ``aurarouter/nodes/<node_id>``.
         """
         if self._grid_config_available:
             try:
@@ -291,16 +390,37 @@ class ConfigLoader:
 
                     cell_config = AsyncGridContext(IpcOptions.from_env()).cell_config
 
-                existing = await cell_config.get("aurarouter")
+                target_key = "aurarouter"
+                if scope == "node":
+                    node_key = self._node_cell_key()
+                    if not node_key:
+                        raise ValueError("Cannot save node-scoped config without AURAGRID_NODE_ID")
+                    target_key = node_key
+
+                existing = await cell_config.get(target_key)
                 merged = dict(existing) if isinstance(existing, dict) else {}
-                merged[key] = value
-                await cell_config.set("aurarouter", merged)
-                logger.info(f"Pushed config change for '{key}' to AuraGrid cell config.")
+
+                value_to_save = value
+                if scope == "shared" and not include_node_overlay and isinstance(value, dict):
+                    base_path = (
+                        getattr(self._current_loader, "config_path", None)
+                        if self._current_loader
+                        else self.config_file_path
+                    )
+                    node_overlay = self._get_effective_node_overlay(base_path)
+                    if key in node_overlay:
+                        value_to_save = _strip_overlay_keys(
+                            value, node_overlay[key], merged.get(key)
+                        )
+
+                merged[key] = value_to_save
+                await cell_config.set(target_key, merged)
+                logger.info(f"Pushed config change for '{key}' to AuraGrid cell key '{target_key}'.")
                 return
             except Exception as e:
                 logger.error(f"Failed to push config change to AuraGrid: {e}")
                 # Fallback to local save if push fails
-        
+
         if self._current_loader:
             self._current_loader.config[key] = value
             try:

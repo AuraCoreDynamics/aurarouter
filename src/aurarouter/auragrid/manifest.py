@@ -26,10 +26,10 @@ def _get_version() -> str:
         if pyproject.exists():
             with open(pyproject, "rb") as f:
                 data = tomllib.load(f)
-            return data.get("project", {}).get("version", "0.6.0")
+            return data.get("project", {}).get("version", "0.7.0")
     except Exception:
         logger.debug("auragrid.manifest._get_version_error", exc_info=True)
-    return "0.6.0"
+    return "0.7.0"
 
 
 class ManifestBuilder:
@@ -56,26 +56,29 @@ class ManifestBuilder:
         mas_id: str,
         display_name: str,
         mode: str = "Distributed",
-        script_path: str = "src/aurarouter/__main__.py",
-        arguments: str = "--config auraconfig.yaml",
+        script_path: Optional[str] = None,
+        arguments: str = "-m aurarouter.auragrid.mas_host",
         managed_venv: Optional[str] = None,
         managed_venv_name: Optional[str] = None,
         requirements_file: str = "requirements.txt",
     ) -> "ManifestBuilder":
         """Add a MAS service definition."""
         venv = managed_venv or managed_venv_name or "aurarouter"
+        python_config: Dict[str, Any] = {
+            "pythonExecutable": "python",
+            "arguments": arguments,
+            "workingDirectory": ".",
+            "managedVenv": venv,
+            "requirementsFile": requirements_file,
+        }
+        if script_path:
+            python_config["scriptPath"] = script_path
         self.services.append({
             "masId": mas_id,
             "displayName": display_name,
             "mode": mode,
             "runtime": "Python",
-            "pythonConfig": {
-                "scriptPath": script_path,
-                "arguments": arguments,
-                "workingDirectory": ".",
-                "managedVenv": venv,
-                "requirementsFile": requirements_file,
-            },
+            "pythonConfig": python_config,
         })
         return self
 

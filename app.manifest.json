@@ -2,7 +2,7 @@
   "$schema": "https://auragrid.io/schemas/app.manifest.schema.json",
   "appId": "aurarouter",
   "name": "AuraRouter - Multi-Model MCP Routing Fabric",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Multi-model MCP routing fabric for local and cloud LLMs with PySide6 desktop GUI and AuraGrid MAS host",
   "websiteUrl": "https://auracoredynamics.com/aurarouter/",
   "repositoryUrl": "https://github.com/AuraCoreDynamics/aurarouter.git",
@@ -12,11 +12,14 @@
       "displayName": "AuraRouter Inference Node",
       "mode": "Distributed",
       "runtime": "Python",
+      "requiredSecrets": [
+        "NVIDIA_API_KEY",
+        "GEMINI_API_KEY"
+      ],
       "pythonConfig": {
         "pythonExecutable": "python",
-        "arguments": "-m aurarouter.cli --config auraconfig.yaml",
-        "managedVenv": "auracore",
-        "managedVenvName": "auracore"
+        "serviceClass": "aurarouter.service:AuraRouterService",
+        "managedVenv": "auracore"
       }
     }
   ],

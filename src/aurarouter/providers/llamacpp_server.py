@@ -471,14 +471,17 @@ class LlamaCppServerProvider(BaseProvider):
 
     def get_telemetry(self):
         """Check if the external llama-server is reachable."""
+        from urllib.parse import urlparse
+
         try:
             from aurarouter.auragrid.contracts import ModelState, ModelTelemetry
         except ImportError:
             return None
         model_id = self.config.get("model_name", self.config.get("endpoint", "unknown"))
         slots_free: int | None = None
+        vram_usage_mb: float | None = None
+        endpoint = self.config.get("endpoint", "http://localhost:8080")
         try:
-            endpoint = self.config.get("endpoint", "http://localhost:8080")
             resp = httpx.get(f"{endpoint.rstrip('/')}/health", timeout=2.0)
             state = ModelState.WARM if resp.status_code == 200 else ModelState.COLD
             if state == ModelState.WARM:
@@ -494,6 +497,11 @@ class LlamaCppServerProvider(BaseProvider):
                             slots_free = max(0, len(slots) - busy)
                 except Exception:
                     pass
+                host = (urlparse(endpoint).hostname or "").lower()
+                if host in ("127.0.0.1", "localhost", "::1"):
+                    from aurarouter.gpu import probe_gpu_vram_mb_cached
+
+                    vram_usage_mb, _ = probe_gpu_vram_mb_cached(ttl_s=5.0)
         except Exception as ex:  # noqa: F841
             logger.debug("providers.llamacpp_server.get_telemetry_error", exc_info=True)
             state = ModelState.COLD
@@ -502,4 +510,5 @@ class LlamaCppServerProvider(BaseProvider):
             provider_name=self.__class__.__name__,
             state=state,
             context_slots_free=slots_free,
+            vram_usage_mb=vram_usage_mb,
         )

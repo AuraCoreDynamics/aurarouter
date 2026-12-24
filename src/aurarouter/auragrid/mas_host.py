@@ -98,9 +98,12 @@ class AuraRouterMasHost:
         logger.info("AuraRouter MAS starting")
 
         try:
-            # Load aurarouter configuration
+            # Load aurarouter configuration and wire hot-reload via grid_config_loader
             config_loader = ConfigLoader(allow_missing=False)
-            self.lifecycle = LifecycleCallbacks(config_loader.load())
+            self.lifecycle = LifecycleCallbacks(
+                config_loader.load(),
+                grid_config_loader=config_loader,
+            )
             await self.lifecycle.startup()
             self.is_running = True
 
@@ -137,9 +140,19 @@ class AuraRouterMasHost:
 
             # Start auction listener
             try:
+                from aurarouter.gpu import probe_gpu_vram_mb
+
                 from .auction import AuctionListener
 
                 node_id = os.environ.get("AURAGRID_NODE_ID", "unknown")
+                total_vram_mb = auction_cfg.get("total_vram_mb")
+                if total_vram_mb is None:
+                    _, probed_total_mb = probe_gpu_vram_mb()
+                    if probed_total_mb is not None:
+                        total_vram_mb = probed_total_mb
+                        logger.info(
+                            "Auto-probed local GPU total VRAM: %.0f MB", total_vram_mb
+                        )
 
                 self._auction_listener = AuctionListener(
                     event_bridge=event_bridge,
@@ -149,7 +162,7 @@ class AuraRouterMasHost:
                     vram_pressure_threshold=float(
                         auction_cfg.get("vram_pressure_threshold", 0.9)
                     ),
-                    total_vram_mb=auction_cfg.get("total_vram_mb"),
+                    total_vram_mb=total_vram_mb,
                 )
                 await self._auction_listener.start()
             except Exception as e:

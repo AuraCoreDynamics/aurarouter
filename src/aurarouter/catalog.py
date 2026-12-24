@@ -3,7 +3,7 @@
 Aggregates providers from three sources:
 
 1. **Built-in** -- providers shipped with AuraRouter (ollama, llamacpp-server,
-   llamacpp, openapi).
+   llamacpp, openapi, claude, gemini, openai, antigravity).
 2. **Entry points** -- external Python packages that register under the
    ``aurarouter.providers`` entry-point group.
 3. **Manual** -- user-configured endpoints in ``provider_catalog.manual``.
@@ -14,6 +14,7 @@ auto-register discovered models into the routing config.
 
 from __future__ import annotations
 
+import importlib.util
 import subprocess
 from dataclasses import dataclass
 from importlib.metadata import entry_points
@@ -129,6 +130,42 @@ class ProviderCatalog:
                 running=False,
                 version="",
                 description="OpenAI-API-compatible endpoints (vLLM, LM Studio, etc.)",
+            ),
+            CatalogEntry(
+                name="claude",
+                provider_type="claude",
+                source="builtin",
+                installed=self._is_module_available("anthropic"),
+                running=False,
+                version="",
+                description="Anthropic Claude native provider",
+            ),
+            CatalogEntry(
+                name="gemini",
+                provider_type="gemini",
+                source="builtin",
+                installed=self._is_module_available("google.genai"),
+                running=False,
+                version="",
+                description="Google Gemini native provider",
+            ),
+            CatalogEntry(
+                name="openai",
+                provider_type="openai",
+                source="builtin",
+                installed=self._is_module_available("openai"),
+                running=False,
+                version="",
+                description="OpenAI native provider",
+            ),
+            CatalogEntry(
+                name="antigravity",
+                provider_type="antigravity",
+                source="builtin",
+                installed=self._is_module_available("google.antigravity"),
+                running=False,
+                version="",
+                description="Google Antigravity native provider",
             ),
         ]
         return builtins
@@ -386,6 +423,13 @@ class ProviderCatalog:
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _is_module_available(self, module_name: str) -> bool:
+        """Check if an optional provider SDK module is importable without importing it."""
+        try:
+            return importlib.util.find_spec(module_name) is not None
+        except (ImportError, ModuleNotFoundError, ValueError):
+            return False
 
     def _is_llamacpp_available(self) -> bool:
         """Check if llama-cpp-python is importable."""

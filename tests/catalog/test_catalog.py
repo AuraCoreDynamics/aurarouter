@@ -62,15 +62,24 @@ def empty_config(tmp_path: Path) -> ConfigLoader:
 # ---------------------------------------------------------------------------
 
 class TestGetBuiltinProviders:
-    def test_returns_four_entries(self, empty_config):
+    def test_returns_eight_entries(self, empty_config):
         catalog = ProviderCatalog(empty_config)
         builtins = catalog.get_builtin_providers()
-        assert len(builtins) == 4
+        assert len(builtins) == 8
 
     def test_builtin_names(self, empty_config):
         catalog = ProviderCatalog(empty_config)
         names = {e.name for e in catalog.get_builtin_providers()}
-        assert names == {"ollama", "llamacpp-server", "llamacpp", "openapi"}
+        assert names == {
+            "ollama",
+            "llamacpp-server",
+            "llamacpp",
+            "openapi",
+            "claude",
+            "gemini",
+            "openai",
+            "antigravity",
+        }
 
     def test_all_are_builtin_source(self, empty_config):
         catalog = ProviderCatalog(empty_config)
@@ -161,6 +170,26 @@ class TestDiscover:
         )
         catalog.discover()
         assert "stale" not in catalog._entries
+
+    def test_discover_real_entrypoints_have_no_broken_warnings(self, empty_config, caplog):
+        import logging
+
+        catalog = ProviderCatalog(empty_config)
+        with caplog.at_level(logging.WARNING, logger="AuraRouter.Catalog"):
+            entries = catalog.discover()
+        broken = [r.message for r in caplog.records if "Failed to load entry point" in r.message]
+        assert broken == []
+        names = {e.name for e in entries}
+        assert {
+            "ollama",
+            "llamacpp-server",
+            "llamacpp",
+            "openapi",
+            "claude",
+            "gemini",
+            "openai",
+            "antigravity",
+        }.issubset(names)
 
 
 # ---------------------------------------------------------------------------

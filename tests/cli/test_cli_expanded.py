@@ -288,10 +288,13 @@ class TestJsonFlag:
 
     @pytest.mark.parametrize("cmd,setup", [
         (["model", "list", "--json"], lambda api: setattr(api, "list_models", MagicMock(return_value=[_ModelInfo()]))),
+        (["--json", "model", "list"], lambda api: setattr(api, "list_models", MagicMock(return_value=[_ModelInfo()]))),
         (["route", "list", "--json"], lambda api: setattr(api, "list_roles", MagicMock(return_value=[_RoleChain()]))),
+        (["--json", "route", "list"], lambda api: setattr(api, "list_roles", MagicMock(return_value=[_RoleChain()]))),
         (["traffic", "--json"], lambda api: setattr(api, "get_traffic", MagicMock(return_value=_TrafficSummary()))),
         (["health", "--json"], lambda api: setattr(api, "check_health", MagicMock(return_value=[_HealthReport()]))),
         (["catalog", "list", "--json"], lambda api: setattr(api, "list_catalog", MagicMock(return_value=[_CatalogEntry()]))),
+        (["--json", "catalog", "list"], lambda api: setattr(api, "list_catalog", MagicMock(return_value=[_CatalogEntry()]))),
         (["budget", "--json"], lambda api: setattr(api, "get_budget_status", MagicMock(return_value={"allowed": True, "daily_spend": 0.5, "monthly_spend": 2.0, "daily_limit": 5.0, "monthly_limit": 50.0, "reason": ""}))),
     ])
     def test_json_valid(self, cmd, setup):
@@ -302,6 +305,20 @@ class TestJsonFlag:
         # Must parse as valid JSON
         data = json.loads(output)
         assert data is not None
+
+    def test_logging_configured_to_stderr(self):
+        import logging
+        import sys
+        from aurarouter.cli import main
+
+        with (
+            patch("logging.basicConfig") as mock_basic_config,
+            patch("aurarouter.cli._make_api", return_value=_mock_api()),
+            patch.object(sys, "argv", ["aurarouter", "--json", "catalog", "list"]),
+        ):
+            main()
+        mock_basic_config.assert_called_once()
+        assert mock_basic_config.call_args.kwargs.get("stream") is sys.stderr
 
 
 # ======================================================================

@@ -1363,12 +1363,21 @@ class ComputeFabric:
             with self._provider_cache_lock:
                 self._provider_cache[model_id] = provider
 
-        # For Ollama providers with discovery, inject discovered endpoints
+        # For Ollama providers with discovery, inject discovered endpoints only when
+        # the model opts in (discover: true, endpoint: "auto", or no explicit endpoint).
         if isinstance(provider, OllamaProvider) and self._ollama_discovery:
-            endpoints = self._ollama_discovery.get_available_endpoints()
-            if endpoints:
-                provider.config["endpoints"] = endpoints
-                logger.debug(f"Injected {len(endpoints)} discovered endpoints for {model_id}")
+            raw_endpoint = provider.config.get("endpoint")
+            endpoint_str = str(raw_endpoint).strip() if raw_endpoint is not None else ""
+            discover_opt_in = (
+                bool(provider.config.get("discover", False))
+                or not endpoint_str
+                or endpoint_str.lower() == "auto"
+            )
+            if discover_opt_in:
+                endpoints = self._ollama_discovery.get_available_endpoints()
+                if endpoints:
+                    provider.config["endpoints"] = endpoints
+                    logger.debug(f"Injected {len(endpoints)} discovered endpoints for {model_id}")
         return provider
 
     # ------------------------------------------------------------------

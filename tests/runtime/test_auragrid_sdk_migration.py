@@ -112,6 +112,33 @@ class TestCanonicalManifestConformance:
         assert built["services"][0]["pythonConfig"]["managedVenv"] == "custom-venv"
         assert built["services"][1]["pythonConfig"]["managedVenv"] == "legacy-venv"
 
+    def test_app_manifest_uses_mas_host_and_pyproject_version(self) -> None:
+        import tomllib
+
+        app_manifest_path = REPO_ROOT / "app.manifest.json"
+        pyproject_path = REPO_ROOT / "pyproject.toml"
+        app_manifest = json.loads(app_manifest_path.read_text(encoding="utf-8"))
+        pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+
+        expected_version = pyproject["project"]["version"]
+        assert app_manifest["version"] == expected_version
+
+        svc = app_manifest["services"][0]
+        assert svc["masId"] == "aurarouter-node"
+        assert svc["pythonConfig"]["arguments"] == "-m aurarouter.auragrid.mas_host"
+
+        dynamic_manifest = create_default_manifest()
+        assert dynamic_manifest["version"] == expected_version
+        dyn_svc = dynamic_manifest["services"][0]
+        assert dyn_svc["masId"] == "aurarouter-node"
+        assert dyn_svc["pythonConfig"]["arguments"] == "-m aurarouter.auragrid.mas_host"
+        assert "scriptPath" not in dyn_svc["pythonConfig"]
+
+        schema = _load_canonical_schema()
+        if schema is not None:
+            validator = jsonschema.Draft7Validator(schema)
+            assert [e.message for e in validator.iter_errors(app_manifest)] == []
+
 
 class TestAuragridPyIntegration:
     """Verify AuraRouter grid adapters work with auragrid-py async clients."""

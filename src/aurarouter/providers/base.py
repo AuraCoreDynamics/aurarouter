@@ -1,7 +1,8 @@
+import logging
 import os
 import threading
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Optional
@@ -11,6 +12,53 @@ import httpx
 from aurarouter.savings.models import GenerateResult
 
 _REAL_HTTPX_CLIENT = httpx.Client
+_LOGGER = logging.getLogger("AuraRouter.Providers")
+_HOST_SECRET_RESOLVER: Callable[[str], Optional[str]] | None = None
+
+
+def set_host_secret_resolver(fn: Callable[[str], Optional[str]] | None) -> None:
+    """Register (or clear) a host-injected secret resolver (e.g. ``host.get_secret``)."""
+    global _HOST_SECRET_RESOLVER
+    _HOST_SECRET_RESOLVER = fn
+
+
+def resolve_secret_value(env_key: str) -> Optional[str]:
+    """Resolve a secret by logical name: host resolver -> AuraSprout vault -> os.environ."""
+    if not env_key:
+        return None
+
+    # 1. Host-injected secret resolver (AuraSprout / AuraGrid proxy worker)
+    resolver = _HOST_SECRET_RESOLVER
+    if resolver is not None:
+        try:
+            val = resolver(env_key)
+            if val:
+                return str(val)
+        except PermissionError:
+            _LOGGER.warning(
+                "Host secret resolver denied access to '%s' (check services[].requiredSecrets)",
+                env_key,
+            )
+        except Exception as exc:
+            _LOGGER.debug("Host secret resolver failed for '%s': %s", env_key, type(exc).__name__)
+
+    # 2. Standalone AuraSprout vault read-only fallback (when importable and initialized)
+    try:
+        from aurasprout.secrets.store import SproutSecretStore
+
+        store = SproutSecretStore()
+        if store.vault_path.exists():
+            record = store.get(env_key)
+            if isinstance(record, dict) and record.get("value"):
+                return str(record["value"])
+    except ImportError:
+        pass
+    except Exception as exc:
+        _LOGGER.debug("AuraSprout vault lookup skipped for '%s': %s", env_key, type(exc).__name__)
+
+    # 3. Legacy environment variable fallback
+    env_val = os.environ.get(env_key)
+    return env_val if env_val else None
 
 
 class BaseProvider(ABC):
@@ -190,13 +238,13 @@ class BaseProvider(ABC):
         )
 
     def resolve_api_key(self) -> Optional[str]:
-        """Resolve an API key from config value or environment variable."""
+        """Resolve an API key from config literal, host secret resolver, vault, or env."""
         key = self.config.get("api_key")
         if key and "YOUR_PASTED_KEY" not in str(key) and "YOUR_API_KEY" not in str(key):
             return key
         env_key = self.config.get("env_key")
         if env_key:
-            return os.environ.get(env_key)
+            return resolve_secret_value(env_key)
         return None
 
     @contextmanager
