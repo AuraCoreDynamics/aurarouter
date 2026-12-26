@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import logging
+import lzma
 import os
 import platform
 import shutil
@@ -21,6 +22,7 @@ from typing import Any
 
 _EXTRACT_MARKER = ".aurarouter_extracted"
 _EXTRACT_LOCK = ".aurarouter_extract.lock"
+_MANIFEST_NAME = "payload.manifest.json"
 _STALE_LOCK_SECONDS = 300.0
 _HASH_CHUNK_BYTES = 1024 * 1024
 _THREAD_LOCKS_GUARD = threading.Lock()
@@ -243,9 +245,14 @@ def _clear_extracted_files(target_dir: Path) -> None:
     """Remove previously extracted binaries/DLLs while preserving payload archives and locks."""
     for entry in list(target_dir.iterdir()):
         name = entry.name
-        if name == _EXTRACT_LOCK or name == _EXTRACT_MARKER:
+        if name == _EXTRACT_LOCK or name == _EXTRACT_MARKER or name == _MANIFEST_NAME:
             continue
-        if name == "payload.tar.gz" or name.startswith("payload.tar.gz."):
+        if (
+            name == "payload.tar.gz"
+            or name.startswith("payload.tar.gz.")
+            or name.endswith(".tar.xz")
+            or ".tar.xz." in name
+        ):
             continue
         if name.endswith(".tmp") and name.startswith(_EXTRACT_MARKER):
             continue
@@ -292,14 +299,104 @@ def _is_extraction_ready(target_dir: Path, binary_name: str, signature: str) -> 
         return False
 
 
+def _extract_v2_manifest(
+    bin_dir: Path,
+    manifest: dict[str, Any],
+    target_dir: Path,
+    logger: logging.Logger,
+) -> None:
+    for layer in manifest.get("layers", []):
+        layer_name = str(layer.get("name") or "layer")
+        chunk_entries = layer.get("chunks") or []
+        chunks: list[Path] = []
+        for entry in chunk_entries:
+            fname = str(entry.get("file") or "")
+            cpath = bin_dir / fname
+            if not cpath.is_file():
+                raise FileNotFoundError(f"Missing payload chunk {fname!r} in {bin_dir}")
+            expected_sha = str(entry.get("sha256") or "")
+            if expected_sha and _sha256_file(cpath) != expected_sha:
+                raise RuntimeError(f"Corrupt payload chunk {fname!r}: SHA-256 mismatch")
+            chunks.append(cpath)
+
+        if not chunks:
+            continue
+
+        logger.info("Extracting v2 layer %s (%d chunk(s)) to %s...", layer_name, len(chunks), target_dir)
+        reader = _ChunkedReader(chunks)
+        try:
+            with io.BufferedReader(reader) as buffered:
+                with lzma.open(buffered, "rb") as lzf:
+                    with tarfile.open(fileobj=lzf, mode="r|") as tf:
+                        tf.extractall(target_dir, filter="data")
+        finally:
+            reader.close()
+
+
+def _is_v2_extraction_ready(
+    target_dir: Path,
+    binary_name: str,
+    signature: str,
+    manifest: dict[str, Any],
+) -> bool:
+    if not _is_extraction_ready(target_dir, binary_name, signature):
+        return False
+    for layer in manifest.get("layers", []):
+        for fentry in layer.get("files", []):
+            if fentry.get("symlink_to"):
+                continue
+            fpath = target_dir / str(fentry.get("name") or "")
+            if not fpath.exists():
+                return False
+            expected_size = fentry.get("size")
+            if isinstance(expected_size, int) and fpath.stat().st_size != expected_size:
+                return False
+    return True
+
+
 def ensure_extracted(bin_dir: Path, package_name: str, plat: str) -> Path:
-    """Extract ``payload.tar.gz`` or chunked ``payload.tar.gz.00+`` safely and atomically.
+    """Extract v2 layered ``*.tar.xz`` or v1 ``payload.tar.gz`` safely and atomically.
 
     Falls back to ``~/.auracore/aurarouter/bin/<package_name>/<plat>`` when
     ``bin_dir`` is read-only (e.g., system site-packages).
     """
     logger = get_backend_logger(package_name)
     binary_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
+
+    manifest_path = bin_dir / _MANIFEST_NAME
+    if manifest_path.is_file():
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        signature = json.dumps(
+            {
+                "kind": "v2",
+                "bundle_sha256": manifest.get("bundle_sha256", ""),
+                "manifest_sha256": _sha256_file(manifest_path),
+            },
+            separators=(",", ":"),
+        )
+        target_dir = (
+            bin_dir
+            if _is_dir_writable(bin_dir)
+            else Path.home() / ".auracore" / "aurarouter" / "bin" / package_name / plat
+        )
+        target_dir.mkdir(parents=True, exist_ok=True)
+        thread_lock = _get_thread_lock(target_dir)
+        with thread_lock:
+            if _is_v2_extraction_ready(target_dir, binary_name, signature, manifest):
+                return target_dir
+            lock_path = target_dir / _EXTRACT_LOCK
+            fd = _acquire_file_lock(lock_path)
+            try:
+                if _is_v2_extraction_ready(target_dir, binary_name, signature, manifest):
+                    return target_dir
+                _clear_extracted_files(target_dir)
+                _extract_v2_manifest(bin_dir, manifest, target_dir, logger)
+                tmp_marker = target_dir / f"{_EXTRACT_MARKER}.{os.getpid()}.tmp"
+                tmp_marker.write_text(signature, encoding="utf-8")
+                os.replace(tmp_marker, target_dir / _EXTRACT_MARKER)
+            finally:
+                _release_file_lock(fd, lock_path)
+        return target_dir
 
     single_archive = bin_dir / "payload.tar.gz"
     chunks = sorted(bin_dir.glob("payload.tar.gz.[0-9][0-9]"))

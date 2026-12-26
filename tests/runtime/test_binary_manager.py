@@ -108,3 +108,52 @@ class TestValidateBinary:
     def test_missing_file(self, tmp_path):
         """Returns False for a non-existent path."""
         assert BinaryManager.validate_binary(tmp_path / "nope") is False
+
+
+    def test_explicit_backend_selection_via_config_and_env(self, tmp_path, monkeypatch):
+        """config['backend'] and AURAROUTER_BACKEND select a sidecar deterministically."""
+        import importlib
+        import importlib.util
+        import types
+
+        monkeypatch.delenv("AURAROUTER_LLAMACPP_BIN", raising=False)
+        binary_name = BinaryManager._binary_name()
+        bin_dir = tmp_path / "fake_cuda12"
+        bin_dir.mkdir()
+        fake_bin = bin_dir / binary_name
+        fake_bin.write_bytes(b"fake")
+
+        setup_called = []
+        fake_mod = types.SimpleNamespace(
+            get_bin_dir=lambda: bin_dir,
+            setup_runtime_environment=lambda: setup_called.append(True),
+        )
+
+        class _Spec:
+            origin = str(tmp_path / "fake_cuda12" / "__init__.py")
+
+        real_find_spec = importlib.util.find_spec
+        real_import = importlib.import_module
+        monkeypatch.setattr(
+            importlib.util,
+            "find_spec",
+            lambda name, *a, **kw: _Spec() if name == "aurarouter_cuda12" else real_find_spec(name, *a, **kw),
+        )
+        monkeypatch.setattr(
+            importlib,
+            "import_module",
+            lambda name, *a, **kw: fake_mod if name == "aurarouter_cuda12" else real_import(name, *a, **kw),
+        )
+        monkeypatch.setattr(BinaryManager, "validate_binary", classmethod(lambda cls, p: p == fake_bin))
+
+        resolved = BinaryManager.resolve_server_binary({"backend": "aurarouter-cuda12"})
+        assert resolved == fake_bin.resolve()
+        assert setup_called == [True]
+
+        monkeypatch.setenv("AURAROUTER_BACKEND", "aurarouter-cuda12")
+        resolved_env = BinaryManager.resolve_server_binary()
+        assert resolved_env == fake_bin.resolve()
+
+        monkeypatch.setenv("AURAROUTER_BACKEND", "aurarouter-nonexistent")
+        with pytest.raises(FileNotFoundError, match="Explicitly requested backend"):
+            BinaryManager.resolve_server_binary()

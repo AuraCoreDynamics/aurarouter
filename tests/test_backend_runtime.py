@@ -323,3 +323,76 @@ def test_binary_manager_discovers_payload_only_and_readonly_sidecar(
     resolved = BinaryManager.resolve_server_binary()
     assert resolved == expected_extracted.resolve()
 
+
+def test_ensure_extracted_v2_layered_xz_and_tamper_rejection(tmp_path: Path) -> None:
+    import hashlib
+    import json
+    import lzma
+
+    bin_dir = tmp_path / "bin" / "win-x64"
+    bin_dir.mkdir(parents=True)
+    binary = _expected_binary_name()
+
+    def _make_xz(files: dict[str, bytes]) -> bytes:
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w:") as tf:
+            for name, content in files.items():
+                ti = tarfile.TarInfo(name=name)
+                ti.size = len(content)
+                tf.addfile(ti, io.BytesIO(content))
+        return lzma.compress(tar_buf.getvalue(), format=lzma.FORMAT_XZ)
+
+    rt_bytes = _make_xz({"cudart64_13.dll": b"rt-payload-" * 30})
+    eng_bytes = _make_xz({binary: b"eng-payload-" * 20})
+    (bin_dir / "cuda-runtime.tar.xz.00").write_bytes(rt_bytes[: len(rt_bytes) // 2])
+    (bin_dir / "cuda-runtime.tar.xz.01").write_bytes(rt_bytes[len(rt_bytes) // 2 :])
+    (bin_dir / "engine.tar.xz").write_bytes(eng_bytes)
+
+    manifest = {
+        "format_version": 2,
+        "compression": "xz",
+        "platform": "win-x64",
+        "bundle_sha256": "test-bundle-sha",
+        "layers": [
+            {
+                "name": "cuda-runtime",
+                "chunks": [
+                    {
+                        "file": "cuda-runtime.tar.xz.00",
+                        "size": len(rt_bytes[: len(rt_bytes) // 2]),
+                        "sha256": hashlib.sha256(rt_bytes[: len(rt_bytes) // 2]).hexdigest(),
+                    },
+                    {
+                        "file": "cuda-runtime.tar.xz.01",
+                        "size": len(rt_bytes) - len(rt_bytes) // 2,
+                        "sha256": hashlib.sha256(rt_bytes[len(rt_bytes) // 2 :]).hexdigest(),
+                    },
+                ],
+                "files": [{"name": "cudart64_13.dll", "size": len(b"rt-payload-" * 30)}],
+            },
+            {
+                "name": "engine",
+                "chunks": [
+                    {
+                        "file": "engine.tar.xz",
+                        "size": len(eng_bytes),
+                        "sha256": hashlib.sha256(eng_bytes).hexdigest(),
+                    }
+                ],
+                "files": [{"name": binary, "size": len(b"eng-payload-" * 20)}],
+            },
+        ],
+    }
+    (bin_dir / "payload.manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    out = backend_runtime.ensure_extracted(bin_dir, "aurarouter-cuda13", "win-x64")
+    assert out == bin_dir
+    assert (bin_dir / "cudart64_13.dll").read_bytes() == b"rt-payload-" * 30
+    assert (bin_dir / binary).read_bytes() == b"eng-payload-" * 20
+
+    # Tamper chunk and remove marker -> must reject SHA-256 mismatch
+    (bin_dir / backend_runtime._EXTRACT_MARKER).unlink()
+    (bin_dir / "engine.tar.xz").write_bytes(b"corrupt")
+    with pytest.raises(RuntimeError, match="SHA-256 mismatch"):
+        backend_runtime.ensure_extracted(bin_dir, "aurarouter-cuda13", "win-x64")
+

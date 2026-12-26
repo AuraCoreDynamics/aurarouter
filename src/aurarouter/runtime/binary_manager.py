@@ -143,6 +143,27 @@ class BinaryManager:
                 logger.info("Using llama-server from AURAROUTER_LLAMACPP_BIN: %s", p)
                 return p.resolve()
 
+        # 1b. Explicit backend selection via config["backend"] or AURAROUTER_BACKEND
+        explicit_backend = (config or {}).get("backend") or os.environ.get("AURAROUTER_BACKEND")
+        if explicit_backend:
+            import importlib
+            import importlib.util
+
+            norm_pkg = str(explicit_backend).strip().replace("-", "_")
+            spec = importlib.util.find_spec(norm_pkg)
+            if spec and spec.origin:
+                plat = cls.detect_platform()
+                module = importlib.import_module(norm_pkg)
+                bin_path = cls._resolve_sidecar_binary_path(module, spec, plat, binary_name)
+                if cls.validate_binary(bin_path):
+                    if hasattr(module, "setup_runtime_environment"):
+                        module.setup_runtime_environment()
+                    logger.info("Using explicitly selected backend: %s", norm_pkg)
+                    return bin_path.resolve()
+            raise FileNotFoundError(
+                f"Explicitly requested backend {explicit_backend!r} is not installed or has no valid {binary_name}"
+            )
+
         # 2. Check Cache
         import importlib.metadata
         import importlib.util
