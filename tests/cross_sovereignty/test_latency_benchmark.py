@@ -54,7 +54,8 @@ ITERATIONS = 100
 
 class TestEdgeComplexityScorerLatency:
     @pytest.fixture(scope="class")
-    def scorer(self):
+    @classmethod
+    def scorer(cls):
         return EdgeComplexityScorer()
 
     def _run_benchmark(self, scorer: EdgeComplexityScorer) -> list[float]:
@@ -100,7 +101,8 @@ class TestEdgeComplexityScorerLatency:
 
 class TestONNXVectorAnalyzerLatency:
     @pytest.fixture(scope="class")
-    def onnx_analyzer(self):
+    @classmethod
+    def onnx_analyzer(cls):
         try:
             from aurarouter.analyzers.onnx_vector import ONNXVectorAnalyzer
             from aurarouter.intent_registry import IntentRegistry
@@ -134,7 +136,8 @@ class TestONNXVectorAnalyzerLatency:
 
 class TestFullPipelineLatency:
     @pytest.fixture(scope="class")
-    def pipeline(self):
+    @classmethod
+    def pipeline(cls):
         from aurarouter.analyzer_pipeline import AnalyzerPipeline
 
         scorer = EdgeComplexityScorer()

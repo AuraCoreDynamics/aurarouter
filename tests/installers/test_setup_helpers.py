@@ -184,7 +184,8 @@ class TestDetectCloudProviders:
         ):
             providers = detect_cloud_providers()
         assert all(not p["installed"] for p in providers)
-        assert len(providers) == 2
+        assert len(providers) == 3
+        assert {p["name"] for p in providers} == {"gemini", "claude", "nvidia"}
 
     def test_gemini_installed(self):
         """google-genai in distributions => gemini.installed=True."""

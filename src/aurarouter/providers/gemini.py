@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import re
 import time
 from collections.abc import AsyncIterator, Iterator
@@ -13,6 +12,7 @@ from aurarouter.errors import (
     ProviderTransientError,
     RateLimitExceededError,
 )
+from aurarouter.providers.base import resolve_secret_value
 from aurarouter.providers.cloud_base import (
     CloudProviderBase,
     clamp_non_negative_int,
@@ -167,8 +167,8 @@ class GeminiProvider(CloudProviderBase):
         genai_mod = self._require_sdk("google.genai", extra="gemini")
         api_key = (
             self.resolve_api_key()
-            or os.environ.get("GEMINI_API_KEY")
-            or os.environ.get("GOOGLE_API_KEY")
+            or resolve_secret_value("GEMINI_API_KEY")
+            or resolve_secret_value("GOOGLE_API_KEY")
         )
         if not api_key:
             raise ValueError(

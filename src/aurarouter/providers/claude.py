@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 from collections.abc import AsyncIterator, Iterator
 from typing import Any
@@ -13,6 +12,7 @@ from aurarouter.errors import (
     ProviderTransientError,
     RateLimitExceededError,
 )
+from aurarouter.providers.base import resolve_secret_value
 from aurarouter.providers.cloud_base import (
     CloudProviderBase,
     clamp_non_negative_int,
@@ -155,7 +155,7 @@ class ClaudeProvider(CloudProviderBase):
             return self._client
 
         anthropic_mod = self._require_sdk("anthropic", extra="claude")
-        api_key = self.resolve_api_key() or os.environ.get("ANTHROPIC_API_KEY")
+        api_key = self.resolve_api_key() or resolve_secret_value("ANTHROPIC_API_KEY")
         if not api_key:
             raise ValueError(
                 "No Anthropic API key provided. Set api_key/env_key in model config "

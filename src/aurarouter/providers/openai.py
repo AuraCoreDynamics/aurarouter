@@ -16,6 +16,7 @@ from aurarouter.errors import (
     ProviderTransientError,
     RateLimitExceededError,
 )
+from aurarouter.providers.base import resolve_secret_value
 from aurarouter.providers.cloud_base import (
     CloudProviderBase,
     clamp_non_negative_int,
@@ -222,8 +223,8 @@ class OpenAIProvider(CloudProviderBase):
     def _resolve_credentials(self) -> tuple[str, str]:
         api_key = (
             self.resolve_api_key()
-            or os.environ.get("OPENAI_API_KEY")
-            or os.environ.get("AZURE_OPENAI_API_KEY")
+            or resolve_secret_value("OPENAI_API_KEY")
+            or resolve_secret_value("AZURE_OPENAI_API_KEY")
             or ""
         )
         return str(api_key), self._azure_ad_token

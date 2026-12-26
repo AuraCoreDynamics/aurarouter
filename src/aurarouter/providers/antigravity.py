@@ -15,6 +15,7 @@ from aurarouter.errors import (
     ProviderTransientError,
     RateLimitExceededError,
 )
+from aurarouter.providers.base import resolve_secret_value
 from aurarouter.providers.cloud_base import (
     CloudProviderBase,
     clamp_non_negative_int,
@@ -178,8 +179,8 @@ class AntigravityProvider(CloudProviderBase):
     def _resolve_key(self) -> str | None:
         return (
             self.resolve_api_key()
-            or os.environ.get("GEMINI_API_KEY")
-            or os.environ.get("GOOGLE_API_KEY")
+            or resolve_secret_value("GEMINI_API_KEY")
+            or resolve_secret_value("GOOGLE_API_KEY")
         )
 
     def _build_config(

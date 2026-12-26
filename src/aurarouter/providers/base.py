@@ -36,7 +36,7 @@ def resolve_secret_value(env_key: str) -> Optional[str]:
                 return str(val)
         except PermissionError:
             _LOGGER.warning(
-                "Host secret resolver denied access to '%s' (check services[].requiredSecrets)",
+                "Host secret resolver denied access to '%s' (check services[].requiredSecrets or services[].optionalSecrets)",
                 env_key,
             )
         except Exception as exc:

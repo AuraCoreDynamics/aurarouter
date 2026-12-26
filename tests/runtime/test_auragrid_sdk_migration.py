@@ -125,7 +125,10 @@ class TestCanonicalManifestConformance:
 
         svc = app_manifest["services"][0]
         assert svc["masId"] == "aurarouter-node"
-        assert svc["pythonConfig"]["arguments"] == "-m aurarouter.auragrid.mas_host"
+        assert svc["pythonConfig"]["serviceClass"] == "aurarouter.service:AuraRouterService"
+        assert svc["requiredSecrets"] == []
+        assert "NVIDIA_API_KEY" in svc["optionalSecrets"]
+        assert "GEMINI_API_KEY" in svc["optionalSecrets"]
 
         dynamic_manifest = create_default_manifest()
         assert dynamic_manifest["version"] == expected_version
@@ -145,10 +148,9 @@ class TestAuragridPyIntegration:
 
     @pytest.mark.asyncio
     async def test_model_storage_round_trip_with_emulated_storage_client(self, tmp_path: Path) -> None:
-        from auragrid import AsyncEmulatedIpcClient, AsyncStorageClient
-
-        emulated_ipc = AsyncEmulatedIpcClient()
-        storage_client = AsyncStorageClient(emulated_ipc)
+        auragrid = pytest.importorskip("auragrid")
+        emulated_ipc = auragrid.AsyncEmulatedIpcClient()
+        storage_client = auragrid.AsyncStorageClient(emulated_ipc)
         storage = GridModelStorage(cache_dir=str(tmp_path / "cache"), storage_client=storage_client)
         await storage.start()
 
@@ -169,10 +171,10 @@ class TestAuragridPyIntegration:
 
     @pytest.mark.asyncio
     async def test_discovery_reads_members_from_async_cell_membership(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        from auragrid import AsyncCellMembership, AsyncEmulatedIpcClient, CellMember
-
-        emulated_ipc = AsyncEmulatedIpcClient()
-        cell_membership = AsyncCellMembership(emulated_ipc)
+        auragrid = pytest.importorskip("auragrid")
+        emulated_ipc = auragrid.AsyncEmulatedIpcClient()
+        cell_membership = auragrid.AsyncCellMembership(emulated_ipc)
+        CellMember = auragrid.CellMember
         expected_endpoint = "http://127.0.0.1:11434"
 
         async def _fake_members() -> List[CellMember]:
@@ -200,10 +202,9 @@ class TestAuragridPyIntegration:
 
     @pytest.mark.asyncio
     async def test_config_loader_reacts_to_cell_config_watch(self) -> None:
-        from auragrid import AsyncCellConfiguration, AsyncEmulatedIpcClient
-
-        emulated_ipc = AsyncEmulatedIpcClient()
-        real_cell_config = AsyncCellConfiguration(emulated_ipc)
+        auragrid = pytest.importorskip("auragrid")
+        emulated_ipc = auragrid.AsyncEmulatedIpcClient()
+        real_cell_config = auragrid.AsyncCellConfiguration(emulated_ipc)
         await real_cell_config.set("aurarouter", "configured")
 
         events = [{"fallback_chain": ["fast-local", "cloud-fallback"]}]

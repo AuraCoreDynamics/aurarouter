@@ -307,7 +307,6 @@ class TestJsonFlag:
         assert data is not None
 
     def test_logging_configured_to_stderr(self):
-        import logging
         import sys
         from aurarouter.cli import main
 
