@@ -17,7 +17,6 @@ dependencies = [
     "onnxruntime>=1.17.0",
     "numpy>=2.0.0",
     "tokenizers>=0.19.0",
-    "benchwarmer>=0.1.0",
     "Pillow>=10.0.0",
 ]
 
@@ -27,6 +26,7 @@ gui-qt = ["PySide6>=6.6"]
 gui-webview = ["pywebview>=6.2"]
 local = ["llama-cpp-python>=0.3.0", "huggingface-hub>=0.20.0"]
 auragrid = ["auragrid>=4.3.0"]
+benchwarmer = ["benchwarmer>=0.1.0"]
 claude = ["anthropic>=0.40"]
 gemini = ["google-genai>=1.0"]
 openai = ["openai>=1.60"]
@@ -43,6 +43,7 @@ all = [
     "llama-cpp-python>=0.3.0",
     "huggingface-hub>=0.20.0",
     "auragrid>=4.3.0",
+    "benchwarmer>=0.1.0",
     "anthropic>=0.40",
     "google-genai>=1.0",
     "openai>=1.60",
