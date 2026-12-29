@@ -26,7 +26,7 @@ gui = ["PySide6>=6.6"]
 gui-qt = ["PySide6>=6.6"]
 gui-webview = ["pywebview>=6.2"]
 local = ["llama-cpp-python>=0.3.0", "huggingface-hub>=0.20.0"]
-auragrid = ["auragrid>=4.0.0"]
+auragrid = ["auragrid>=4.3.0"]
 claude = ["anthropic>=0.40"]
 gemini = ["google-genai>=1.0"]
 openai = ["openai>=1.60"]
@@ -42,7 +42,7 @@ all = [
     "PySide6>=6.6",
     "llama-cpp-python>=0.3.0",
     "huggingface-hub>=0.20.0",
-    "auragrid>=4.0.0",
+    "auragrid>=4.3.0",
     "anthropic>=0.40",
     "google-genai>=1.0",
     "openai>=1.60",
