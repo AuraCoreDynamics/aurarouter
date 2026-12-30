@@ -36,6 +36,14 @@
       "description": "Launch AuraRouter model orchestration GUI"
     }
   ],
+  "cliEntryPoints": [
+    {
+      "name": "aurarouter",
+      "context": "Python",
+      "entryCommand": "aurarouter.cli:main",
+      "description": "AuraRouter multi-model MCP routing CLI"
+    }
+  ],
   "distribution": {
     "channels": [
       "stable"
